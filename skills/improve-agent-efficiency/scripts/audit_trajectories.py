@@ -362,7 +362,20 @@ KNOWN_PLUGIN_CLIS = {
 
 KNOWN_PLUGIN_MCP_PREFIXES = {
     "firebase-mcp-server": "firebase",
+    "firebase_firebase-mcp-server": "firebase",
 }
+
+MCP_ATTRIBUTION_TOOLS = frozenset({"call_mcp_tool", "list_resources", "read_resource"})
+WORKSPACE_DOT_DIRS = (".agents", ".agent", "_agents", "_agent")
+NATIVE_PLUGIN_MANIFEST_RELPATHS = (
+    "plugin.json",
+    ".antigravity-plugin/plugin.json",
+    ".gemini-plugin/plugin.json",
+)
+HOOK_OVERWRITE_NOTICE_RE = re.compile(
+    r"(?:a\s+)?pre-tool\s+hook\s+(?:rewrote|changed\s+the\s+arguments)[^\n]*",
+    re.IGNORECASE,
+)
 
 PLUGIN_SKILL_READ_RE = re.compile(
     r"/plugins/([A-Za-z0-9][A-Za-z0-9._-]*)/(?:.+/)?SKILL\.md$", re.IGNORECASE
@@ -411,6 +424,20 @@ def extract_hook_denial_guard(text_or_step, status=None):
         if prefix and len(prefix) <= 64:
             return prefix
     return first_line[:64].strip() or "Unknown Guard"
+
+
+def extract_hook_overwrite_notice(text_or_step):
+    """Return matched notice header string if a PreToolUse hook rewrote tool arguments, else None."""
+    text = (
+        (text_or_step.get("content", "") or "")
+        if isinstance(text_or_step, dict)
+        else (text_or_step or "")
+    )
+    if not text or not isinstance(text, str):
+        return None
+    head = text[:400]
+    m = HOOK_OVERWRITE_NOTICE_RE.search(head)
+    return m.group(0).strip() if m else None
 
 
 def _split_shell_segments(cmd_str):
@@ -714,8 +741,116 @@ def extract_command_script_targets(cmd_str):
     return targets
 
 
-def discover_installed_customizations(config_dir=None):
-    """Discover installed plugins, standalone skills, MCP servers, and custom agents."""
+def _matches_any_pattern(name, patterns):
+    for pat in patterns or ():
+        if not isinstance(pat, str) or not pat:
+            continue
+        try:
+            if re.fullmatch(pat, name):
+                return True
+        except re.error:
+            if pat == name:
+                return True
+    return False
+
+
+def _resolve_manifest_path(raw_path, manifest_file, fallback_root=None):
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    p_str = raw_path.strip()
+    if p_str.startswith("~/") or p_str == "~":
+        return Path(os.path.expanduser(p_str))
+    p_obj = Path(p_str)
+    if p_obj.is_absolute():
+        return p_obj
+    base_parent = manifest_file.parent
+    if base_parent.name in WORKSPACE_DOT_DIRS:
+        cand = base_parent.parent / p_obj
+        if cand.exists():
+            return cand
+    cand_direct = base_parent / p_obj
+    if cand_direct.exists() or fallback_root is None:
+        return cand_direct
+    return Path(fallback_root) / p_obj
+
+
+def _collect_json_manifest_dirs(
+    manifest_file, fallback_root=None, _visited=None, _depth=0
+):
+    """Resolve child customization directories declared in skills.json or plugins.json."""
+    if _depth > 8 or not manifest_file.exists() or not manifest_file.is_file():
+        return []
+    visited = set(_visited or ())
+    try:
+        resolved_mf = str(manifest_file.resolve())
+    except OSError:
+        resolved_mf = str(manifest_file)
+    if resolved_mf in visited:
+        return []
+    visited.add(resolved_mf)
+
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+
+    discovered = []
+    for inh in data.get("inherits") or []:
+        if not isinstance(inh, dict):
+            continue
+        inh_path = _resolve_manifest_path(
+            inh.get("path"), manifest_file, fallback_root=fallback_root
+        )
+        if inh_path is None:
+            continue
+        inc_only = inh.get("include_only")
+        exc_list = inh.get("exclude")
+        for child_dir in _collect_json_manifest_dirs(
+            inh_path, fallback_root=fallback_root, _visited=visited, _depth=_depth + 1
+        ):
+            cname = child_dir.name
+            if inc_only and not _matches_any_pattern(cname, inc_only):
+                continue
+            if exc_list and _matches_any_pattern(cname, exc_list):
+                continue
+            discovered.append(child_dir)
+
+    top_exclude = data.get("exclude")
+    for ent in data.get("entries") or []:
+        if not isinstance(ent, dict):
+            continue
+        ent_dir = _resolve_manifest_path(
+            ent.get("path"), manifest_file, fallback_root=fallback_root
+        )
+        if ent_dir is None or not ent_dir.exists() or not ent_dir.is_dir():
+            continue
+        inc_only = ent.get("include_only")
+        exc_list = ent.get("exclude")
+        try:
+            sub_entries = sorted(ent_dir.iterdir())
+        except OSError:
+            continue
+        for child_dir in sub_entries:
+            if not child_dir.is_dir():
+                continue
+            cname = child_dir.name
+            if inc_only and not _matches_any_pattern(cname, inc_only):
+                continue
+            if exc_list and _matches_any_pattern(cname, exc_list):
+                continue
+            if top_exclude and _matches_any_pattern(cname, top_exclude):
+                continue
+            discovered.append(child_dir)
+
+    return discovered
+
+
+def discover_installed_customizations(
+    config_dir=None, antigravity_dir=None, workspace_dirs=None
+):
+    """Discover installed plugins, standalone/manifest/builtin skills, MCP servers, and custom agents."""
     cfg_dir = (
         Path(config_dir)
         if config_dir is not None
@@ -727,12 +862,14 @@ def discover_installed_customizations(config_dir=None):
     agents = {}
     mcp_to_plugin = dict(KNOWN_PLUGIN_MCP_PREFIXES)
     agent_to_plugin = {}
+    skill_to_plugin = {}
     cli_to_plugin = {}
 
     for pname, clis in KNOWN_PLUGIN_CLIS.items():
         for cli in clis:
             cli_to_plugin[cli.lower()] = pname
 
+    config_overrides = {}
     config_json = cfg_dir / "config.json"
     if config_json.exists():
         try:
@@ -740,28 +877,65 @@ def discover_installed_customizations(config_dir=None):
             raw_plugins = data.get("plugins") or {}
             if isinstance(raw_plugins, dict):
                 for pname, pcfg in raw_plugins.items():
-                    enabled = (
-                        bool(pcfg.get("enabled", True))
-                        if isinstance(pcfg, dict)
-                        else True
-                    )
-                    plugins[pname] = {"enabled": enabled}
+                    if isinstance(pcfg, bool):
+                        config_overrides[pname] = pcfg
+                        plugins[pname] = {"enabled": pcfg}
+                    elif isinstance(pcfg, dict) and "enabled" in pcfg:
+                        enabled = bool(pcfg["enabled"])
+                        config_overrides[pname] = enabled
+                        plugins[pname] = {"enabled": enabled}
         except Exception:
             pass
 
+    ws_roots = [Path(w) for w in (workspace_dirs or ()) if w]
+
+    candidate_plugin_dirs = []
     plugins_dir = cfg_dir / "plugins"
     if plugins_dir.exists() and plugins_dir.is_dir():
         try:
-            plugin_entries = sorted(plugins_dir.iterdir())
+            candidate_plugin_dirs.extend(
+                p for p in sorted(plugins_dir.iterdir()) if p.is_dir()
+            )
         except OSError:
-            plugin_entries = []
-        for pdir in plugin_entries:
-            if not pdir.is_dir():
-                continue
-            pname = pdir.name
-            pj_data = {}
-            pj = pdir / "plugin.json"
-            if pj.exists():
+            pass
+
+    candidate_plugin_dirs.extend(
+        _collect_json_manifest_dirs(cfg_dir / "plugins.json", fallback_root=cfg_dir)
+    )
+    for ws_root in ws_roots:
+        for dot in WORKSPACE_DOT_DIRS:
+            ws_pdir = ws_root / dot / "plugins"
+            if ws_pdir.exists() and ws_pdir.is_dir():
+                try:
+                    candidate_plugin_dirs.extend(
+                        p for p in sorted(ws_pdir.iterdir()) if p.is_dir()
+                    )
+                except OSError:
+                    pass
+            candidate_plugin_dirs.extend(
+                _collect_json_manifest_dirs(
+                    ws_root / dot / "plugins.json", fallback_root=ws_root
+                )
+            )
+
+    seen_plugin_dirs = set()
+    for pdir in candidate_plugin_dirs:
+        if not pdir.is_dir():
+            continue
+        try:
+            rp = str(pdir.resolve())
+        except OSError:
+            rp = str(pdir)
+        if rp in seen_plugin_dirs:
+            continue
+        seen_plugin_dirs.add(rp)
+
+        pname = pdir.name
+        pj_data = {}
+        invalid_manifest = False
+        for rel_manifest in NATIVE_PLUGIN_MANIFEST_RELPATHS:
+            pj = pdir / rel_manifest
+            if pj.exists() and pj.is_file():
                 try:
                     decoded = json.loads(
                         pj.read_text(encoding="utf-8", errors="ignore")
@@ -769,63 +943,81 @@ def discover_installed_customizations(config_dir=None):
                 except Exception:
                     decoded = {}
                 if not isinstance(decoded, dict):
-                    continue
+                    invalid_manifest = True
+                    break
                 pj_data = decoded
-            if pname not in plugins:
-                plugins[pname] = {"enabled": not bool(pj_data.get("disabled", False))}
+                break
+        if invalid_manifest:
+            continue
 
-            # Discover plugin-declared CLI names if present in plugin.json or auth.json
-            for key in ("cli", "clis", "bin"):
-                val = pj_data.get(key)
-                if isinstance(val, str) and val.strip():
-                    cli_to_plugin.setdefault(val.strip().lower(), pname)
-                elif isinstance(val, list):
-                    for item in val:
-                        if isinstance(item, str) and item.strip():
-                            cli_to_plugin.setdefault(item.strip().lower(), pname)
-                elif isinstance(val, dict):
-                    for k in val:
-                        if isinstance(k, str) and k.strip():
-                            cli_to_plugin.setdefault(k.strip().lower(), pname)
+        if pname in config_overrides:
+            plugins[pname] = {"enabled": config_overrides[pname]}
+        elif pname not in plugins:
+            plugins[pname] = {"enabled": not bool(pj_data.get("disabled", False))}
 
-            auth_json = pdir / "auth.json"
-            if auth_json.exists():
-                try:
-                    adata = json.loads(
-                        auth_json.read_text(encoding="utf-8", errors="ignore")
-                    )
-                    if isinstance(adata, dict):
-                        for cli_val in adata.get("clis", []) or []:
-                            if isinstance(cli_val, str) and cli_val.strip():
-                                cli_to_plugin.setdefault(cli_val.strip().lower(), pname)
-                except Exception:
-                    pass
+        p_enabled = plugins[pname]["enabled"]
 
-            # Discover plugin-bundled MCP servers
-            for mf in pdir.glob("*mcp*.json"):
-                try:
-                    mdata = json.loads(mf.read_text(encoding="utf-8", errors="ignore"))
-                    for sname, scfg in (mdata.get("mcpServers") or {}).items():
-                        mcp_to_plugin[sname] = pname
-                        if sname not in mcp_servers:
-                            mcp_servers[sname] = {
-                                "enabled": plugins[pname]["enabled"]
-                                and not (
-                                    isinstance(scfg, dict)
-                                    and bool(scfg.get("disabled"))
-                                )
-                            }
-                except Exception:
-                    pass
+        # Discover plugin-declared CLI names if present in plugin.json or auth.json
+        for key in ("cli", "clis", "bin"):
+            val = pj_data.get(key)
+            if isinstance(val, str) and val.strip():
+                cli_to_plugin.setdefault(val.strip().lower(), pname)
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, str) and item.strip():
+                        cli_to_plugin.setdefault(item.strip().lower(), pname)
+            elif isinstance(val, dict):
+                for k in val:
+                    if isinstance(k, str) and k.strip():
+                        cli_to_plugin.setdefault(k.strip().lower(), pname)
 
-            # Discover plugin-bundled agents
-            p_agents_dir = pdir / "agents"
-            if p_agents_dir.exists() and p_agents_dir.is_dir():
-                for af in sorted(p_agents_dir.glob("*.md")):
-                    aname = af.stem
-                    agent_to_plugin[aname] = pname
-                    if aname not in agents:
-                        agents[aname] = {"enabled": plugins[pname]["enabled"]}
+        auth_json = pdir / "auth.json"
+        if auth_json.exists():
+            try:
+                adata = json.loads(
+                    auth_json.read_text(encoding="utf-8", errors="ignore")
+                )
+                if isinstance(adata, dict):
+                    for cli_val in adata.get("clis", []) or []:
+                        if isinstance(cli_val, str) and cli_val.strip():
+                            cli_to_plugin.setdefault(cli_val.strip().lower(), pname)
+            except Exception:
+                pass
+
+        # Discover plugin-bundled MCP servers
+        for mf in pdir.glob("*mcp*.json"):
+            try:
+                mdata = json.loads(mf.read_text(encoding="utf-8", errors="ignore"))
+                for sname, scfg in (mdata.get("mcpServers") or {}).items():
+                    mcp_to_plugin[sname] = pname
+                    mcp_to_plugin[f"{pname}_{sname}"] = pname
+                    if sname not in mcp_servers:
+                        mcp_servers[sname] = {
+                            "enabled": p_enabled
+                            and not (
+                                isinstance(scfg, dict) and bool(scfg.get("disabled"))
+                            )
+                        }
+            except Exception:
+                pass
+
+        # Discover plugin-bundled skills
+        p_skills_dir = pdir / "skills"
+        if p_skills_dir.exists() and p_skills_dir.is_dir():
+            for smd in sorted(p_skills_dir.glob("*/SKILL.md")):
+                sname = smd.parent.name
+                skill_to_plugin.setdefault(sname, pname)
+                if sname not in skills:
+                    skills[sname] = {"enabled": p_enabled}
+
+        # Discover plugin-bundled agents
+        p_agents_dir = pdir / "agents"
+        if p_agents_dir.exists() and p_agents_dir.is_dir():
+            for af in sorted(p_agents_dir.glob("*.md")):
+                aname = af.stem
+                agent_to_plugin[aname] = pname
+                if aname not in agents:
+                    agents[aname] = {"enabled": p_enabled}
 
     mcp_json = cfg_dir / "mcp_config.json"
     if mcp_json.exists():
@@ -847,6 +1039,41 @@ def discover_installed_customizations(config_dir=None):
             sname = smd.parent.name
             skills[sname] = {"enabled": True}
 
+    for manifest_skill_dir in _collect_json_manifest_dirs(
+        cfg_dir / "skills.json", fallback_root=cfg_dir
+    ):
+        if (manifest_skill_dir / "SKILL.md").exists():
+            skills[manifest_skill_dir.name] = {"enabled": True}
+
+    for ws_root in ws_roots:
+        for dot in WORKSPACE_DOT_DIRS:
+            ws_sdir = ws_root / dot / "skills"
+            if ws_sdir.exists() and ws_sdir.is_dir():
+                for smd in sorted(ws_sdir.glob("*/SKILL.md")):
+                    skills[smd.parent.name] = {"enabled": True}
+            for manifest_skill_dir in _collect_json_manifest_dirs(
+                ws_root / dot / "skills.json", fallback_root=ws_root
+            ):
+                if (manifest_skill_dir / "SKILL.md").exists():
+                    skills[manifest_skill_dir.name] = {"enabled": True}
+            ws_adir = ws_root / dot / "agents"
+            if ws_adir.exists() and ws_adir.is_dir():
+                for af in sorted(ws_adir.glob("*.md")):
+                    agents.setdefault(af.stem, {"enabled": True})
+
+    # Builtin skills discovery (when antigravity_dir is provided or running non-mocked default config)
+    ag_root = (
+        Path(antigravity_dir)
+        if antigravity_dir is not None
+        else (locate_antigravity_dir() if config_dir is None else None)
+    )
+    if ag_root is not None:
+        builtin_skills_dir = ag_root / "builtin" / "skills"
+        if builtin_skills_dir.exists() and builtin_skills_dir.is_dir():
+            for smd in sorted(builtin_skills_dir.glob("*/SKILL.md")):
+                sname = smd.parent.name
+                skills.setdefault(sname, {"enabled": True, "builtin": True})
+
     agents_dir = cfg_dir / "agents"
     if agents_dir.exists() and agents_dir.is_dir():
         for af in sorted(agents_dir.glob("*.md")):
@@ -859,6 +1086,7 @@ def discover_installed_customizations(config_dir=None):
         "agents": agents,
         "mcp_to_plugin": mcp_to_plugin,
         "agent_to_plugin": agent_to_plugin,
+        "skill_to_plugin": skill_to_plugin,
         "cli_to_plugin": cli_to_plugin,
     }
 
@@ -869,6 +1097,7 @@ def aggregate_customization_usage(conv_list, installed=None):
     mcp_to_plugin = dict(KNOWN_PLUGIN_MCP_PREFIXES)
     mcp_to_plugin.update(inst.get("mcp_to_plugin", {}))
     agent_to_plugin = dict(inst.get("agent_to_plugin", {}))
+    skill_to_plugin = dict(inst.get("skill_to_plugin", {}))
 
     categories = ("plugins", "skills", "mcp_servers", "agents")
     records = {}
@@ -877,7 +1106,7 @@ def aggregate_customization_usage(conv_list, installed=None):
         records[cat] = {}
         conv_sets[cat] = defaultdict(set)
         for name, meta in (inst.get(cat) or {}).items():
-            records[cat][name] = {
+            rec = {
                 "enabled": bool(meta.get("enabled", True))
                 if isinstance(meta, dict)
                 else True,
@@ -888,6 +1117,9 @@ def aggregate_customization_usage(conv_list, installed=None):
                 "agent": 0,
                 "conversations": 0,
             }
+            if isinstance(meta, dict) and meta.get("builtin"):
+                rec["builtin"] = True
+            records[cat][name] = rec
 
     def _bump(cat, name, channel, cid):
         if not name:
@@ -906,14 +1138,29 @@ def aggregate_customization_usage(conv_list, installed=None):
         records[cat][name]["total"] += 1
         conv_sets[cat][name].add(cid)
 
+    def _resolve_mcp_parent_plugin(sname):
+        if sname in mcp_to_plugin:
+            return mcp_to_plugin[sname]
+        if "_" in sname:
+            prefix, rest = sname.split("_", 1)
+            if prefix in records["plugins"]:
+                return prefix
+            if rest in mcp_to_plugin:
+                return mcp_to_plugin[rest]
+        return None
+
     for c in conv_list:
         cid = c.get("id", "")
         for ev_cat, ev_name, ev_chan in c.get("customization_events", []):
             _bump(ev_cat, ev_name, ev_chan, cid)
-            if ev_cat == "mcp_servers" and ev_name in mcp_to_plugin:
-                _bump("plugins", mcp_to_plugin[ev_name], "mcp", cid)
+            if ev_cat == "mcp_servers":
+                parent_plug = _resolve_mcp_parent_plugin(ev_name)
+                if parent_plug:
+                    _bump("plugins", parent_plug, "mcp", cid)
             elif ev_cat == "agents" and ev_name in agent_to_plugin:
                 _bump("plugins", agent_to_plugin[ev_name], "agent", cid)
+            elif ev_cat == "skills" and ev_name in skill_to_plugin:
+                _bump("plugins", skill_to_plugin[ev_name], ev_chan, cid)
 
     out = {}
     for cat in categories:
@@ -1360,7 +1607,20 @@ def parse_conversations(
         persistent_hook_sys_msg_count = 0
         persistent_hook_sys_msg_chars = 0
         hook_denials_by_guard = Counter()
+        hook_overwrites_by_tool = Counter()
         customization_events = []
+        status_polls_count = 0
+        consecutive_poll_loops = 0
+        last_action_was_status_poll = False
+        daemon_cmd_calls = 0
+        notif_timeout_cmd_calls = 0
+        bg_without_timeout_cmd_calls = 0
+        subagent_invocations = 0
+        subagents_by_model = Counter()
+        subagents_by_workspace = Counter()
+        subagents_by_type = Counter()
+        workflow_runs = 0
+        swarm_calls = 0
 
         try:
             with open(tpath, "r", encoding="utf-8", errors="ignore") as f:
@@ -1421,6 +1681,7 @@ def parse_conversations(
                         seen_models_in_conv.append(to_clean)
 
             if st == "USER_INPUT" or source == "USER_EXPLICIT":
+                last_action_was_status_poll = False
                 user_turns_count += 1
                 user_turn_indices.append(i)
                 total_prompt_chars += len(content)
@@ -1564,11 +1825,27 @@ def parse_conversations(
 
             used_cmd_step_ids = set()
             counted_denial_step_ids = set()
+            counted_overwrite_step_ids = set()
             for tc_idx, tc in enumerate(tc_list):
                 tname = tc.get("name")
                 args = tc.get("args") or tc.get("arguments") or {}
                 if not isinstance(args, dict):
                     continue
+
+                is_status_poll_call = (
+                    tname == "manage_task"
+                    and str(args.get("Action") or args.get("action") or "")
+                    .strip()
+                    .lower()
+                    == "status"
+                ) or tname == "command_status"
+                if is_status_poll_call:
+                    status_polls_count += 1
+                    if last_action_was_status_poll:
+                        consecutive_poll_loops += 1
+                    last_action_was_status_poll = True
+                else:
+                    last_action_was_status_poll = False
 
                 for k in ["Cwd", "TargetFile", "AbsolutePath", "Path"]:
                     v = args.get(k)
@@ -1662,10 +1939,9 @@ def parse_conversations(
                     )
 
                 elif tname in READ_TOOLS:
-                    file_views_count += 1
                     s_line = args.get("StartLine")
                     e_line = args.get("EndLine")
-                    is_bounded = s_line is not None and e_line is not None
+                    byte_offset = args.get("ByteOffset")
                     tc_call_id = tc.get("id") or tc.get("tool_call_id")
                     other_call_ids = {
                         other_id
@@ -1676,11 +1952,13 @@ def parse_conversations(
                         )
                         if other_id is not None
                     }
+                    matched_read_idx = None
                     matched_read_step = None
                     if tc_call_id is not None:
-                        for r_step in tool_result_steps:
+                        for r_idx, r_step in enumerate(tool_result_steps):
                             r_call_id = r_step.get("tool_call_id") or r_step.get("id")
                             if r_call_id == tc_call_id:
+                                matched_read_idx = r_idx
                                 matched_read_step = r_step
                                 break
                     if matched_read_step is None and tc_idx < len(tool_result_steps):
@@ -1693,7 +1971,46 @@ def parse_conversations(
                                 or pos_call_id in other_call_ids
                             )
                         ):
+                            matched_read_idx = tc_idx
                             matched_read_step = pos_step
+
+                    if matched_read_step is not None:
+                        read_denial_g = extract_hook_denial_guard(matched_read_step)
+                        if read_denial_g is not None:
+                            if (
+                                matched_read_idx is not None
+                                and matched_read_idx not in counted_denial_step_ids
+                            ):
+                                counted_denial_step_ids.add(matched_read_idx)
+                                hook_denials_by_guard[read_denial_g] += 1
+                            continue
+
+                    ow_notice = (
+                        extract_hook_overwrite_notice(matched_read_step)
+                        if matched_read_step is not None
+                        else None
+                    )
+                    if (
+                        ow_notice is not None
+                        and matched_read_idx is not None
+                        and matched_read_idx not in counted_overwrite_step_ids
+                    ):
+                        counted_overwrite_step_ids.add(matched_read_idx)
+                        hook_overwrites_by_tool[tname] += 1
+
+                    ow_bounds_read = bool(
+                        ow_notice
+                        and any(
+                            k in ow_notice.lower()
+                            for k in ("startline", "endline", "byteoffset")
+                        )
+                    )
+                    is_bounded = (
+                        (s_line is not None and e_line is not None)
+                        or (byte_offset is not None)
+                        or ow_bounds_read
+                    )
+                    file_views_count += 1
                     v_len = (
                         len(matched_read_step.get("content", "") or "")
                         if matched_read_step is not None
@@ -1721,18 +2038,19 @@ def parse_conversations(
                         file_views_bounded += 1
                         file_views_bounded_chars += v_len
                         t_key = norm_path(t_file) or t_file
-                        try:
-                            s_int = int(s_line)
-                            e_int = int(e_line)
-                            file_lines_read_gross[t_key].append((s_int, e_int))
-                            file_lines_read_epoch[t_key].append((s_int, e_int))
-                        except Exception:
-                            pass
+                        if s_line is not None and e_line is not None:
+                            try:
+                                s_int = int(s_line)
+                                e_int = int(e_line)
+                                file_lines_read_gross[t_key].append((s_int, e_int))
+                                file_lines_read_epoch[t_key].append((s_int, e_int))
+                            except Exception:
+                                pass
                     else:
                         file_views_unbounded += 1
                         file_views_unbounded_chars += v_len
 
-                elif tname == "call_mcp_tool":
+                elif tname in MCP_ATTRIBUTION_TOOLS:
                     sname = clean_str(
                         args.get("ServerName")
                         or args.get("server_name")
@@ -1749,13 +2067,30 @@ def parse_conversations(
                             break
 
                 elif tname == "invoke_subagent":
+                    subagent_invocations += 1
                     aname = clean_str(
                         args.get("TypeName")
                         or args.get("type_name")
                         or args.get("subagent_type")
                     )
+                    m_tier = (
+                        clean_str(args.get("Model") or args.get("model")) or "inherit"
+                    )
+                    ws_mode = (
+                        clean_str(args.get("Workspace") or args.get("workspace"))
+                        or "inherit"
+                    )
+                    subagents_by_model[m_tier] += 1
+                    subagents_by_workspace[ws_mode] += 1
                     if aname:
+                        subagents_by_type[aname] += 1
                         customization_events.append(("agents", aname, "agent"))
+
+                elif tname == "run_workflow":
+                    workflow_runs += 1
+
+                elif tname == "swarm":
+                    swarm_calls += 1
 
                 elif tname == "run_command":
                     exit_code = None
@@ -1839,6 +2174,21 @@ def parse_conversations(
                         # Hook-denied commands never executed; exclude from CLI/script attribution and runtime failures
                         continue
 
+                    # Antigravity 2.0 async & daemon command hygiene
+                    is_daemon_flag = args.get("IsDaemon") is True
+                    notif_timeout_val = args.get("NotificationTimeoutSeconds")
+                    wait_ms_val = args.get("WaitMsBeforeAsync")
+                    if is_daemon_flag:
+                        daemon_cmd_calls += 1
+                    if notif_timeout_val is not None:
+                        notif_timeout_cmd_calls += 1
+                    elif not is_daemon_flag and wait_ms_val is not None:
+                        try:
+                            if int(wait_ms_val) <= 1000:
+                                bg_without_timeout_cmd_calls += 1
+                        except (TypeError, ValueError):
+                            pass
+
                     # Channel 2 customization attribution: CLI-backed plugins and skill scripts
                     for exe in extract_command_executables(raw_cmd_str):
                         if exe in effective_cli_to_plugin:
@@ -1913,14 +2263,23 @@ def parse_conversations(
                         }
                     )
 
-            # Capture any PreToolUse hook denials on non-run_command tool results
+            # Capture any PreToolUse hook denials and argument overwrites on remaining tool results
             for r_idx, r_step in enumerate(tool_result_steps):
-                if r_idx in counted_denial_step_ids:
-                    continue
-                denial_g = extract_hook_denial_guard(r_step)
-                if denial_g is not None:
-                    counted_denial_step_ids.add(r_idx)
-                    hook_denials_by_guard[denial_g] += 1
+                if r_idx not in counted_denial_step_ids:
+                    denial_g = extract_hook_denial_guard(r_step)
+                    if denial_g is not None:
+                        counted_denial_step_ids.add(r_idx)
+                        hook_denials_by_guard[denial_g] += 1
+                if r_idx not in counted_overwrite_step_ids:
+                    ow_n = extract_hook_overwrite_notice(r_step)
+                    if ow_n is not None:
+                        counted_overwrite_step_ids.add(r_idx)
+                        ow_tool = (
+                            tc_list[r_idx].get("name")
+                            if r_idx < len(tc_list)
+                            else "other"
+                        ) or "other"
+                        hook_overwrites_by_tool[ow_tool] += 1
 
         # Infer associated repository
         matched_repo_norm = None
@@ -2108,9 +2467,22 @@ def parse_conversations(
                 "tool_call_counts": dict(tool_call_counts),
                 "total_tool_calls": sum(tool_call_counts.values()),
                 "write_to_file_modes": dict(write_to_file_modes),
+                "file_write_modes": dict(write_to_file_modes),
                 "surgical_edits": surgical_edits_count,
                 "hook_denials_total": sum(hook_denials_by_guard.values()),
                 "hook_denials_by_guard": dict(hook_denials_by_guard),
+                "hook_overwrites_by_tool": dict(hook_overwrites_by_tool),
+                "status_polls_count": status_polls_count,
+                "consecutive_poll_loops": consecutive_poll_loops,
+                "daemon_cmd_calls": daemon_cmd_calls,
+                "notif_timeout_cmd_calls": notif_timeout_cmd_calls,
+                "bg_without_timeout_cmd_calls": bg_without_timeout_cmd_calls,
+                "subagent_invocations": subagent_invocations,
+                "subagents_by_model": dict(subagents_by_model),
+                "subagents_by_workspace": dict(subagents_by_workspace),
+                "subagents_by_type": dict(subagents_by_type),
+                "workflow_runs": workflow_runs,
+                "swarm_calls": swarm_calls,
                 "compactions_count": compactions_count,
                 "model_switches_count": model_switches_count,
                 "persistent_hook_sys_msg_count": persistent_hook_sys_msg_count,
@@ -2324,10 +2696,37 @@ def calculate_cohort_summary(conv_list, installed_customizations=None):
     write_to_file_totals = Counter()
     tool_call_counts_totals = Counter()
     hook_denials_by_guard_totals = Counter()
+    hook_overwrites_by_tool_totals = Counter()
+    subagents_by_model_totals = Counter()
+    subagents_by_workspace_totals = Counter()
+    subagents_by_type_totals = Counter()
     for c in conv_list:
         write_to_file_totals.update(c.get("write_to_file_modes", {}))
         tool_call_counts_totals.update(c.get("tool_call_counts", {}))
         hook_denials_by_guard_totals.update(c.get("hook_denials_by_guard", {}))
+        hook_overwrites_by_tool_totals.update(c.get("hook_overwrites_by_tool", {}))
+        subagents_by_model_totals.update(c.get("subagents_by_model", {}))
+        subagents_by_workspace_totals.update(c.get("subagents_by_workspace", {}))
+        subagents_by_type_totals.update(c.get("subagents_by_type", {}))
+
+    total_hook_overwrites = sum(hook_overwrites_by_tool_totals.values())
+    total_status_polls = sum(c.get("status_polls_count", 0) for c in conv_list)
+    total_poll_loop_events = sum(c.get("consecutive_poll_loops", 0) for c in conv_list)
+    convs_with_poll_loops = sum(
+        1 for c in conv_list if c.get("consecutive_poll_loops", 0) > 0
+    )
+    total_daemon_cmds = sum(c.get("daemon_cmd_calls", 0) for c in conv_list)
+    total_notif_timeout_cmds = sum(
+        c.get("notif_timeout_cmd_calls", 0) for c in conv_list
+    )
+    total_bg_no_timeout_cmds = sum(
+        c.get("bg_without_timeout_cmd_calls", 0) for c in conv_list
+    )
+    total_subagent_invocations = sum(
+        c.get("subagent_invocations", 0) for c in conv_list
+    )
+    total_workflow_runs = sum(c.get("workflow_runs", 0) for c in conv_list)
+    total_swarm_calls = sum(c.get("swarm_calls", 0) for c in conv_list)
 
     total_tool_calls = sum(tool_call_counts_totals.values())
     total_hook_denials = sum(hook_denials_by_guard_totals.values())
@@ -2596,6 +2995,7 @@ def calculate_cohort_summary(conv_list, installed_customizations=None):
             "overlap_pct": unmodified_overlap_ratio,
         },
         "write_to_file_modes": dict(write_to_file_totals),
+        "file_write_modes": dict(write_to_file_totals),
         "tool_call_counts": dict(tool_call_counts_totals),
         "total_tool_calls": total_tool_calls,
         "surgical_edits": surgical_edits,
@@ -2604,6 +3004,28 @@ def calculate_cohort_summary(conv_list, installed_customizations=None):
             "total": total_hook_denials,
             "per_100_tool_calls": hook_denials_per_100_tools,
             "by_guard": dict(hook_denials_by_guard_totals),
+        },
+        "hook_overwrites": {
+            "total": total_hook_overwrites,
+            "by_tool": dict(hook_overwrites_by_tool_totals),
+        },
+        "polling_loops": {
+            "total_status_polls": total_status_polls,
+            "consecutive_loop_events": total_poll_loop_events,
+            "conversations_with_loops": convs_with_poll_loops,
+        },
+        "async_command_hygiene": {
+            "daemon_calls": total_daemon_cmds,
+            "with_notification_timeout_calls": total_notif_timeout_cmds,
+            "background_without_timeout_calls": total_bg_no_timeout_cmds,
+        },
+        "orchestration_telemetry": {
+            "subagent_invocations": total_subagent_invocations,
+            "subagents_by_model": dict(subagents_by_model_totals),
+            "subagents_by_workspace": dict(subagents_by_workspace_totals),
+            "subagents_by_type": dict(subagents_by_type_totals),
+            "workflow_runs": total_workflow_runs,
+            "swarm_calls": total_swarm_calls,
         },
         "cache_drift_diagnostics": {
             "compactions_total": total_compactions,
@@ -3018,7 +3440,11 @@ def run_audit(
 
     ide_workspaces = discover_ide_workspaces(ws_storage_dir)
     candidate_repos = discover_git_repositories(ide_workspaces, base_dir)
-    installed_customizations = discover_installed_customizations(config_dir=config_dir)
+    installed_customizations = discover_installed_customizations(
+        config_dir=config_dir,
+        antigravity_dir=base_dir,
+        workspace_dirs=list(candidate_repos.values()) if config_dir is None else None,
+    )
 
     all_convs, total_candidates = parse_conversations(
         brain_dirs=brain_dirs,

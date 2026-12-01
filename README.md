@@ -25,10 +25,11 @@ An automated diagnostic runbook and toolset that inspects past agent conversatio
 
 The skill bundles two standalone, zero-dependency Python scripts in `scripts/` and disclosed reference manuals in `references/`:
 
-1. **Host Environment & Rule Budget Probe ([`scripts/probe_environment.py`](./skills/improve-agent-efficiency/scripts/probe_environment.py)):**
-   - Tests UTF-8 codec resilience in-memory without polluting `stdout`.
+1. **Host Environment & Antigravity 2.0 Customization Probe ([`scripts/probe_environment.py`](./skills/improve-agent-efficiency/scripts/probe_environment.py)):**
+   - Tests UTF-8 codec resilience in-memory without polluting `stdout` and detects installed Antigravity 2.0, IDE, and CLI surface paths.
    - Inspects host availability and version strings for standard engineering & Antigravity CLI binaries (`git`, `gh`, `rg`, `fd`, `jq`, `curl`, `python`, `python3`, `uv`, `node`, `pnpm`, `npm`, `cargo`, `go`, `dotnet`, `agy`, plus platform package managers `brew`, `winget`, `pwsh`, `apt`).
-   - Audits `~/.gemini/GEMINI.md`, `~/.gemini/AGENTS.md`, `~/.gemini/config/GEMINI.md`, `~/.gemini/config/AGENTS.md`, and `~/.gemini/config/rules/*.md` against Antigravity's **`24,000`-byte per-file truncation cap** and **`20,000`-token `defaultRulesBudget`**, as well as binary discrepancies and `hooks.json` presence.
+   - Audits global, enabled-plugin, and workspace (`--workspace <dir>`) rules against Antigravity's **`24,000`-byte per-file truncation cap** (expanding `@[label](path)` includes) and **`20,000`-token `defaultRulesBudget`** (separating `trigger: model_decision` conditional rules from `always_on` rules, exempting built-in plugin rules, and flagging unsupported YAML frontmatter in standalone `GEMINI.md`/`AGENTS.md`).
+   - Validates Antigravity 2.0 `hooks.json` event schemas (`PreToolUse`/`PostToolUse` grouped matchers vs `SessionStart`/`PreInvocation`/`PostInvocation`/`Stop` flat handlers, legacy-only tool matchers, deprecated `ephemeralMessage`, and native plugin `<plugin_dir>/hooks.json` placement), `mcp_config.json` (`/sse` deprecation and Stdio binaries), and custom `agents/*.md` built-in tool conflicts.
    - Writes diagnostic output to `host_environment_probe.json`.
 
 2. **Causal Trajectory Auditor ([`scripts/audit_trajectories.py`](./skills/improve-agent-efficiency/scripts/audit_trajectories.py)):**
@@ -126,18 +127,18 @@ python3 -m unittest discover -s tests -v
 ```pwsh
 # Windows (PowerShell)
 # 1. Comparative efficiency gains & token burn audit
-python .\skills\improve-agent-efficiency\scripts\audit_trajectories.py .\scratch --since 2026-10-07 --compare
+py -3 .\skills\improve-agent-efficiency\scripts\audit_trajectories.py .\scratch --since 2026-10-07 --compare
 
 # 2. Rapid repository inventory (<2 seconds)
-python .\skills\improve-agent-efficiency\scripts\audit_trajectories.py .\scratch --inventory-only
+py -3 .\skills\improve-agent-efficiency\scripts\audit_trajectories.py .\scratch --inventory-only
 
 # 3. Deep diagnostic probe & trajectory audit
-python .\skills\improve-agent-efficiency\scripts\probe_environment.py .\scratch
-python .\skills\improve-agent-efficiency\scripts\audit_trajectories.py .\scratch --limit 50 --exclude temp-repo
+py -3 .\skills\improve-agent-efficiency\scripts\probe_environment.py .\scratch --workspace .
+py -3 .\skills\improve-agent-efficiency\scripts\audit_trajectories.py .\scratch --limit 50 --exclude temp-repo
 
 # 4. Repository safety check & unit test suite
-python .\scripts\check_repo_safety.py
-python -m unittest discover -s tests -v
+py -3 .\scripts\check_repo_safety.py
+py -3 -m unittest discover -s tests -v
 ```
 
 ### Command-Line Arguments
@@ -150,11 +151,14 @@ The `audit_trajectories.py` script supports the following filtering parameters:
 | `--compare` | Flag | `False` | Compare target window against baseline history and compute efficiency gains / token burn deltas |
 | `--since` | String (`YYYY-MM-DD` / timestamp) | `None` | Restrict parsing to sessions recorded on or after this date/time (or start of target window) |
 | `--until` | String (`YYYY-MM-DD` / timestamp) | `None` | Restrict parsing to sessions recorded on or before this date/time (inclusive) |
+| `--baseline-since` | String (`YYYY-MM-DD` / timestamp) | `None` | Bound the lower date of the baseline cohort in `--compare` mode |
+| `--conv` | String | `None` | Comma-separated list of conversation IDs to audit directly (includes audit/headless sessions and emits `per_conversation`) |
 | `--limit` | Integer | `100` | Maximum number of recent matching conversations to parse (applied after `--repo` / `--exclude`) |
 | `--repo` | String | `None` | Filter parsing to sessions matching a repository substring |
 | `--exclude` | String | `None` | Comma-separated list of repository names to exclude from parsing |
 | `--exclude-conv` | String | `None` | Comma-separated list of conversation IDs to exclude from parsing |
 | `--include-audit-sessions` | Flag | `False` | Include self and audit/meta-evaluation sessions (default: excluded) |
+| `--include-subagents` | Flag | `False` | Include subagent/headless (`user_turns == 0`) sessions in primary cohort metrics |
 | `--all` | Flag | `False` | Parse all discovered conversations across all storage locations |
 | `--inventory-only` | Flag | `False` | Discover repositories and `created_at` date boundaries rapidly without parsing full transcripts |
 | `--print-summary` | Flag | `False` | Print structured JSON summary payload directly to stdout for headless piping |

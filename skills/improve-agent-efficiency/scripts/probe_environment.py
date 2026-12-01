@@ -9,10 +9,12 @@ discrepancies between global agent rules and actual system capabilities.
 import os
 import sys
 import json
+import re
 import shutil
 import platform
 import subprocess
 from pathlib import Path
+from urllib.parse import urlparse
 from datetime import datetime
 
 # Enforce UTF-8 for console output
@@ -124,9 +126,494 @@ def probe_host_binaries():
 RULE_FILE_BYTE_CAP = 24000
 AGGREGATE_RULES_TOKEN_BUDGET = 20000
 
+RULE_INCLUDE_RE = re.compile(
+    r"(?<!!)\B@\[[^\]]*\]\(([^)]+)\)|^@\[[^\]]*\]\(([^)]+)\)", re.MULTILINE
+)
+FRONTMATTER_BLOCK_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 
-def probe_global_configuration_discrepancies(binaries):
-    """Cross-references active GEMINI.md / AGENTS.md rules against detected binaries and Antigravity size budgets."""
+GROUPED_HOOK_EVENTS = frozenset({"PreToolUse", "PostToolUse"})
+FLAT_HOOK_EVENTS = frozenset(
+    {"SessionStart", "PreInvocation", "PostInvocation", "Stop"}
+)
+LEGACY_TO_V2_HOOK_TOOLS = (
+    ("replace_file_content", "edit_file"),
+    ("multi_replace_file_content", "edit_file"),
+    ("write_to_file", "write_file"),
+    ("view_file", "read_file"),
+    ("command_status", "manage_task"),
+)
+AGENT_BUILTIN_CONFLICT_TOOLS = frozenset(
+    {"read_file", "write_file", "edit_file", "run_command", "send_message"}
+)
+AGENT_LEGACY_TOOLS = frozenset(
+    {
+        "view_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "command_status",
+        "send_command_input",
+    }
+)
+WORKSPACE_DOT_DIRS = (".agents", ".agent", "_agents", "_agent")
+NATIVE_PLUGIN_MANIFEST_RELPATHS = (
+    "plugin.json",
+    ".antigravity-plugin/plugin.json",
+    ".gemini-plugin/plugin.json",
+)
+
+
+def _extract_frontmatter_info(text):
+    """Parse lightweight YAML frontmatter keys and list items without external dependencies."""
+    m = FRONTMATTER_BLOCK_RE.match(text or "")
+    if not m:
+        return False, {}, []
+    raw_fm = m.group(1)
+    scalars = {}
+    tools_list = []
+    in_tools_list = False
+    for line in raw_fm.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if in_tools_list:
+            if stripped.startswith("- "):
+                item = stripped[2:].strip().strip("\"'")
+                if item:
+                    tools_list.append(item)
+                continue
+            elif not line[:1].isspace():
+                in_tools_list = False
+        if ":" in stripped and not stripped.startswith("- "):
+            k, v = stripped.split(":", 1)
+            key = k.strip().lower()
+            val = v.strip()
+            if key == "tools":
+                if val.startswith("[") and val.endswith("]"):
+                    for part in val[1:-1].split(","):
+                        p_clean = part.strip().strip("\"'")
+                        if p_clean:
+                            tools_list.append(p_clean)
+                elif not val:
+                    in_tools_list = True
+            else:
+                scalars[key] = val.strip("\"'")
+    return True, scalars, tools_list
+
+
+def _expand_rule_includes(text, rule_file, search_roots, _visited=None, _depth=0):
+    """Expand @[label](path) includes up to 5 levels deep for accurate 24,000-byte cap checks."""
+    if _depth >= 5 or not text or "@[" not in text:
+        return text
+    visited = set(_visited or ())
+    try:
+        visited.add(str(rule_file.resolve()))
+    except OSError:
+        pass
+
+    pattern = re.compile(r"(?<!!)\@\[[^\]]*\]\(([^)]+)\)")
+
+    def _repl(match):
+        rel_raw = (match.group(1) or "").strip().strip("\"'")
+        if not rel_raw or "://" in rel_raw or rel_raw.startswith("#"):
+            return match.group(0)
+        candidates = [rule_file.parent / rel_raw] + [
+            root / rel_raw for root in search_roots if root is not None
+        ]
+        for cand in candidates:
+            try:
+                if cand.exists() and cand.is_file():
+                    resolved = str(cand.resolve())
+                    if resolved in visited:
+                        return match.group(0)
+                    inc_text = cand.read_text(encoding="utf-8", errors="ignore")
+                    next_visited = set(visited)
+                    next_visited.add(resolved)
+                    return _expand_rule_includes(
+                        inc_text, cand, search_roots, next_visited, _depth + 1
+                    )
+            except OSError:
+                continue
+        return match.group(0)
+
+    return pattern.sub(_repl, text)
+
+
+def _read_native_plugin_manifest(plugin_dir):
+    """Return (has_native_manifest, manifest_dict) for a plugin directory."""
+    for rel in NATIVE_PLUGIN_MANIFEST_RELPATHS:
+        cand = plugin_dir / rel
+        if cand.exists() and cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(data, dict):
+                    return True, data
+            except Exception:
+                return True, {}
+    return False, {}
+
+
+def _discover_plugins_and_discrepancies(config_root, workspace_roots, discrepancies):
+    """Discover enabled plugins and flag native plugins with misplaced hooks/hooks.json."""
+    config_overrides = {}
+    config_json = config_root / "config.json"
+    if config_json.exists():
+        try:
+            cdata = json.loads(config_json.read_text(encoding="utf-8", errors="ignore"))
+            raw_plugins = cdata.get("plugins") if isinstance(cdata, dict) else None
+            if isinstance(raw_plugins, dict):
+                for pname, pcfg in raw_plugins.items():
+                    if isinstance(pcfg, bool):
+                        config_overrides[pname] = pcfg
+                    elif isinstance(pcfg, dict) and "enabled" in pcfg:
+                        config_overrides[pname] = bool(pcfg["enabled"])
+        except Exception:
+            pass
+
+    plugin_Parent_dirs = [config_root / "plugins"]
+    for ws_dir in workspace_roots:
+        for dot in WORKSPACE_DOT_DIRS:
+            plugin_Parent_dirs.append(ws_dir / dot / "plugins")
+
+    enabled_plugin_dirs = []
+    seen_pdirs = set()
+    for p_parent in plugin_Parent_dirs:
+        if not p_parent.exists() or not p_parent.is_dir():
+            continue
+        try:
+            entries = sorted(p_parent.iterdir())
+        except OSError:
+            continue
+        for pdir in entries:
+            if not pdir.is_dir():
+                continue
+            try:
+                resolved_pdir = str(pdir.resolve())
+            except OSError:
+                resolved_pdir = str(pdir)
+            if resolved_pdir in seen_pdirs:
+                continue
+            seen_pdirs.add(resolved_pdir)
+
+            pname = pdir.name
+            is_native, pj_data = _read_native_plugin_manifest(pdir)
+            if pname in config_overrides:
+                is_enabled = config_overrides[pname]
+            else:
+                is_enabled = not bool(pj_data.get("disabled", False))
+
+            if (
+                is_native
+                and (pdir / "hooks" / "hooks.json").exists()
+                and not (pdir / "hooks.json").exists()
+            ):
+                discrepancies.append(
+                    {
+                        "type": "native_plugin_misplaced_hooks_json",
+                        "file": str(pdir / "hooks" / "hooks.json"),
+                        "finding": f"Native plugin '{pname}' places hooks.json inside hooks/hooks.json; Antigravity 2.0 only loads <plugin_dir>/hooks.json for native plugins.",
+                        "remediation": f"Move hooks/hooks.json to {pdir / 'hooks.json'}.",
+                    }
+                )
+
+            if is_enabled:
+                enabled_plugin_dirs.append(pdir)
+
+    return enabled_plugin_dirs
+
+
+def _resolve_workspace_chain(workspace_dir):
+    """Return ancestor directories from workspace_dir up to enclosing git root."""
+    if not workspace_dir:
+        return []
+    try:
+        start = Path(workspace_dir).resolve()
+    except OSError:
+        return []
+    if not start.exists():
+        return []
+    if start.is_file():
+        start = start.parent
+
+    git_root = None
+    for cand in [start] + list(start.parents):
+        if (cand / ".git").exists():
+            git_root = cand
+            break
+
+    if git_root is None:
+        return [start]
+
+    chain = []
+    curr = start
+    while True:
+        chain.append(curr)
+        if curr == git_root or curr.parent == curr:
+            break
+        curr = curr.parent
+    return chain
+
+
+def _audit_hooks_file(hooks_path, discrepancies):
+    """Validate an Antigravity 2.0 hooks.json file for event structures, matchers, and deprecated step types."""
+    try:
+        raw = hooks_path.read_text(encoding="utf-8", errors="ignore")
+        data = json.loads(raw)
+    except Exception as exc:
+        discrepancies.append(
+            {
+                "type": "hooks_json_parse_error",
+                "file": str(hooks_path),
+                "finding": f"Could not parse {hooks_path.name}: {exc}",
+                "remediation": "Fix JSON syntax in hooks.json.",
+            }
+        )
+        return
+
+    if not isinstance(data, dict):
+        discrepancies.append(
+            {
+                "type": "invalid_hook_event_structure",
+                "file": str(hooks_path),
+                "finding": f"{hooks_path} must contain a top-level JSON object mapping hook names to event specs.",
+                "remediation": "Wrap hook definitions in named top-level keys.",
+            }
+        )
+        return
+
+    for hook_name, spec in data.items():
+        if not isinstance(spec, dict):
+            discrepancies.append(
+                {
+                    "type": "invalid_hook_event_structure",
+                    "file": str(hooks_path),
+                    "finding": f"Hook '{hook_name}' in {hooks_path.name} must map to an object.",
+                    "remediation": "Use an object containing event keys (PreToolUse, PostToolUse, SessionStart, etc.).",
+                }
+            )
+            continue
+        if spec.get("enabled") is False:
+            continue
+
+        for ev_key, ev_val in spec.items():
+            if ev_key == "enabled":
+                continue
+            if ev_key in GROUPED_HOOK_EVENTS:
+                if not isinstance(ev_val, list):
+                    discrepancies.append(
+                        {
+                            "type": "invalid_hook_event_structure",
+                            "file": str(hooks_path),
+                            "finding": f"{ev_key} in hook '{hook_name}' must be a list of grouped matcher objects.",
+                            "remediation": f'Wrap {ev_key} handlers in [{{"matcher": "...", "hooks": [...]}}].',
+                        }
+                    )
+                    continue
+                for grp in ev_val:
+                    if not isinstance(grp, dict) or not isinstance(
+                        grp.get("hooks"), list
+                    ):
+                        discrepancies.append(
+                            {
+                                "type": "invalid_hook_event_structure",
+                                "file": str(hooks_path),
+                                "finding": f'{ev_key} in hook \'{hook_name}\' requires grouped {{"matcher": "...", "hooks": [...]}} entries.',
+                                "remediation": f"Wrap handlers under a 'hooks' array with a 'matcher' regex for {ev_key}.",
+                            }
+                        )
+                        continue
+                    matcher = str(grp.get("matcher", "") or "")
+                    if matcher not in ("*", ""):
+                        missing_pairs = []
+                        for legacy_t, v2_t in LEGACY_TO_V2_HOOK_TOOLS:
+                            if legacy_t in matcher and v2_t not in matcher:
+                                missing_pairs.append(f"{legacy_t} -> {v2_t}")
+                        if missing_pairs:
+                            discrepancies.append(
+                                {
+                                    "type": "legacy_only_hook_matcher",
+                                    "file": str(hooks_path),
+                                    "finding": f"{ev_key} matcher '{matcher}' in '{hook_name}' targets legacy tool names without Antigravity 2.0 counterparts ({', '.join(missing_pairs)}).",
+                                    "remediation": "Include Antigravity 2.0 tool names (edit_file, write_file, read_file, manage_task) in the matcher regex.",
+                                }
+                            )
+                    for h in grp.get("hooks", []):
+                        if isinstance(h, dict) and "ephemeralMessage" in str(
+                            h.get("command", "")
+                        ):
+                            discrepancies.append(
+                                {
+                                    "type": "deprecated_ephemeral_message_hook",
+                                    "file": str(hooks_path),
+                                    "finding": f"Hook '{hook_name}' ({ev_key}) emits deprecated ephemeralMessage.",
+                                    "remediation": "Use systemMessage ({'systemMessage': {'systemMessage': '...'}}) instead of deprecated ephemeralMessage.",
+                                }
+                            )
+            elif ev_key in FLAT_HOOK_EVENTS:
+                if not isinstance(ev_val, list):
+                    discrepancies.append(
+                        {
+                            "type": "invalid_hook_event_structure",
+                            "file": str(hooks_path),
+                            "finding": f"{ev_key} in hook '{hook_name}' must be a flat list of handler objects.",
+                            "remediation": f'Provide handler objects [{{"command": "..."}}] directly under {ev_key}.',
+                        }
+                    )
+                    continue
+                for h in ev_val:
+                    if (
+                        not isinstance(h, dict)
+                        or "hooks" in h
+                        or not isinstance(h.get("command"), str)
+                    ):
+                        discrepancies.append(
+                            {
+                                "type": "invalid_hook_event_structure",
+                                "file": str(hooks_path),
+                                "finding": f"{ev_key} in hook '{hook_name}' uses a grouped wrapper or lacks 'command'; {ev_key} requires a flat handler list.",
+                                "remediation": f"Remove 'matcher'/'hooks' wrapper and place {{\"command\": \"...\"}} directly in {ev_key}.",
+                            }
+                        )
+                        continue
+                    if "ephemeralMessage" in h.get("command", ""):
+                        discrepancies.append(
+                            {
+                                "type": "deprecated_ephemeral_message_hook",
+                                "file": str(hooks_path),
+                                "finding": f"Hook '{hook_name}' ({ev_key}) emits deprecated ephemeralMessage.",
+                                "remediation": "Use systemMessage ({'systemMessage': {'systemMessage': '...'}}) instead of deprecated ephemeralMessage.",
+                            }
+                        )
+            else:
+                discrepancies.append(
+                    {
+                        "type": "invalid_hook_event_structure",
+                        "file": str(hooks_path),
+                        "finding": f"Unsupported lifecycle event '{ev_key}' in hook '{hook_name}'.",
+                        "remediation": "Use SessionStart, PreToolUse, PostToolUse, PreInvocation, PostInvocation, or Stop.",
+                    }
+                )
+
+
+def _audit_mcp_config(mcp_path, binaries, discrepancies):
+    """Audit mcp_config.json for unsupported legacy HTTP+SSE endpoints and missing Stdio binaries."""
+    try:
+        data = json.loads(mcp_path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        return
+
+    for sname, scfg in servers.items():
+        if not isinstance(scfg, dict) or scfg.get("disabled") is True:
+            continue
+        url = scfg.get("url") or scfg.get("serverUrl")
+        if isinstance(url, str) and url.strip():
+            parsed = urlparse(url.strip())
+            if parsed.path.rstrip("/").lower().endswith("/sse"):
+                discrepancies.append(
+                    {
+                        "type": "unsupported_mcp_sse_transport",
+                        "file": str(mcp_path),
+                        "server": sname,
+                        "finding": f"MCP server '{sname}' configures legacy SSE endpoint '{url}', which Antigravity 2.0 does not support.",
+                        "remediation": "Point 'url' to the server's Streamable HTTP endpoint (typically '/mcp') or bridge via 'mcp-remote' over Stdio.",
+                    }
+                )
+        cmd = scfg.get("command")
+        if isinstance(cmd, str) and cmd.strip():
+            expanded = os.path.expanduser(cmd.strip())
+            if os.path.sep in expanded or (
+                os.path.altsep and os.path.altsep in expanded
+            ):
+                installed = Path(expanded).exists()
+            elif expanded in binaries:
+                installed = bool(binaries[expanded].get("installed"))
+            else:
+                installed = shutil.which(expanded) is not None
+            if not installed:
+                discrepancies.append(
+                    {
+                        "type": "missing_mcp_command_binary",
+                        "file": str(mcp_path),
+                        "server": sname,
+                        "tool": cmd.strip(),
+                        "finding": f"MCP Stdio server '{sname}' requires executable '{cmd.strip()}', which was not found on PATH.",
+                        "remediation": f"Install '{cmd.strip()}' or update command path in {mcp_path.name}.",
+                    }
+                )
+
+
+def _audit_custom_agents(agent_dirs, discrepancies):
+    """Audit custom agent definitions for Antigravity 2.0 built-in tool conflicts and legacy tool names."""
+    seen = set()
+    for adir in agent_dirs:
+        if not adir.exists() or not adir.is_dir():
+            continue
+        for af in sorted(adir.glob("*.md")):
+            try:
+                resolved = str(af.resolve())
+            except OSError:
+                resolved = str(af)
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            try:
+                text = af.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            has_fm, _, tools_list = _extract_frontmatter_info(text)
+            if not has_fm or not tools_list:
+                continue
+            conflicts = sorted(
+                {t for t in tools_list if t in AGENT_BUILTIN_CONFLICT_TOOLS}
+            )
+            if conflicts:
+                discrepancies.append(
+                    {
+                        "type": "agent_builtin_tool_conflict",
+                        "file": str(af),
+                        "finding": f"Custom agent '{af.stem}' explicitly declares built-in tool(s) {conflicts}, which can cause Antigravity 2.0 'multiple tools resolved with name' executor failures.",
+                        "remediation": f"Remove {conflicts} from '{af.name}' frontmatter tools list and use built-in capability flags instead.",
+                    }
+                )
+            legacy = sorted({t for t in tools_list if t in AGENT_LEGACY_TOOLS})
+            if legacy:
+                discrepancies.append(
+                    {
+                        "type": "agent_legacy_tool_name",
+                        "file": str(af),
+                        "finding": f"Custom agent '{af.stem}' references legacy 1.x tool name(s) {legacy}.",
+                        "remediation": f"Update '{af.name}' to Antigravity 2.0 tool names (read_file, edit_file, write_file, manage_task) via capability flags.",
+                    }
+                )
+
+
+def probe_antigravity_surfaces():
+    """Report installed Antigravity 2.0, IDE, and CLI state directories."""
+    gemini_home = Path.home() / ".gemini"
+    return {
+        "antigravity_2_0_dir": str(gemini_home / "antigravity"),
+        "antigravity_2_0_present": (gemini_home / "antigravity").exists(),
+        "antigravity_ide_dir": str(gemini_home / "antigravity-ide"),
+        "antigravity_ide_present": (gemini_home / "antigravity-ide").exists(),
+        "antigravity_cli_settings": str(
+            gemini_home / "antigravity-cli" / "settings.json"
+        ),
+        "antigravity_cli_configured": (
+            gemini_home / "antigravity-cli" / "settings.json"
+        ).exists(),
+    }
+
+
+def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
+    """Cross-references active rules, hooks.json, mcp_config.json, and custom agents against Antigravity 2.0 specs."""
     discrepancies = []
     gemini_home = Path.home() / ".gemini"
     config_root = gemini_home / "config"
@@ -136,27 +623,96 @@ def probe_global_configuration_discrepancies(binaries):
     agents_config_path = config_root / "AGENTS.md"
     hooks_config_path = config_root / "hooks.json"
 
-    rule_files = []
+    workspace_chain = _resolve_workspace_chain(workspace_dir)
+    ws_roots = [workspace_chain[-1]] if workspace_chain else []
+
+    enabled_plugin_dirs = _discover_plugins_and_discrepancies(
+        config_root, ws_roots, discrepancies
+    )
+
+    # Collect (path, is_standalone) rule entries with path deduplication
+    rule_entries = []
     seen_paths = set()
+
+    def _add_rule(cand, is_standalone):
+        if cand.exists() and cand.is_file():
+            try:
+                resolved = str(cand.resolve())
+            except OSError:
+                resolved = str(cand)
+            if resolved not in seen_paths:
+                seen_paths.add(resolved)
+                rule_entries.append((cand, is_standalone))
+
     for candidate in (
         root_gemini_path,
         root_agents_path,
         gemini_config_path,
         agents_config_path,
     ):
-        if candidate.exists():
-            resolved = str(candidate.resolve())
-            if resolved not in seen_paths:
-                seen_paths.add(resolved)
-                rule_files.append(candidate)
+        _add_rule(candidate, True)
+
     rules_dir = config_root / "rules"
     if rules_dir.exists() and rules_dir.is_dir():
         for rf_cand in sorted(rules_dir.glob("*.md")):
-            resolved = str(rf_cand.resolve())
-            if resolved not in seen_paths:
-                seen_paths.add(resolved)
-                rule_files.append(rf_cand)
+            _add_rule(rf_cand, False)
 
+    for pdir in enabled_plugin_dirs:
+        p_rules = pdir / "rules"
+        if p_rules.exists() and p_rules.is_dir():
+            for rf_cand in sorted(p_rules.glob("*.md")):
+                _add_rule(rf_cand, False)
+
+    for ws_anc in workspace_chain:
+        _add_rule(ws_anc / "GEMINI.md", True)
+        _add_rule(ws_anc / "AGENTS.md", True)
+        for dot in WORKSPACE_DOT_DIRS:
+            ws_rules_dir = ws_anc / dot / "rules"
+            if ws_rules_dir.exists() and ws_rules_dir.is_dir():
+                for rf_cand in sorted(ws_rules_dir.glob("*.md")):
+                    _add_rule(rf_cand, False)
+
+    # Audit lifecycle hooks across global, enabled plugins, and workspace roots
+    hook_files = [hooks_config_path] + [p / "hooks.json" for p in enabled_plugin_dirs]
+    for ws_anc in workspace_chain:
+        for dot in WORKSPACE_DOT_DIRS:
+            hook_files.append(ws_anc / dot / "hooks.json")
+    seen_hooks = set()
+    active_hook_files = []
+    for hf in hook_files:
+        if hf.exists() and hf.is_file():
+            try:
+                rhf = str(hf.resolve())
+            except OSError:
+                rhf = str(hf)
+            if rhf not in seen_hooks:
+                seen_hooks.add(rhf)
+                active_hook_files.append(hf)
+                _audit_hooks_file(hf, discrepancies)
+
+    # Audit MCP configs across global and enabled plugins
+    mcp_files = [config_root / "mcp_config.json"] + [
+        p / "mcp_config.json" for p in enabled_plugin_dirs
+    ]
+    seen_mcp = set()
+    for mf in mcp_files:
+        if mf.exists() and mf.is_file():
+            try:
+                rmf = str(mf.resolve())
+            except OSError:
+                rmf = str(mf)
+            if rmf not in seen_mcp:
+                seen_mcp.add(rmf)
+                _audit_mcp_config(mf, binaries, discrepancies)
+
+    # Audit custom agent definitions
+    agent_dirs = [config_root / "agents"] + [p / "agents" for p in enabled_plugin_dirs]
+    for ws_anc in workspace_chain:
+        for dot in WORKSPACE_DOT_DIRS:
+            agent_dirs.append(ws_anc / dot / "agents")
+    _audit_custom_agents(agent_dirs, discrepancies)
+
+    rule_files = [rf for rf, _ in rule_entries]
     if gemini_config_path.exists():
         primary_config_path = gemini_config_path
     elif root_gemini_path.exists():
@@ -170,28 +726,58 @@ def probe_global_configuration_discrepancies(binaries):
         return {
             "config_found": False,
             "config_path": str(primary_config_path),
-            "hooks_configured": hooks_config_path.exists(),
+            "hooks_configured": bool(active_hook_files),
             "total_rule_bytes": 0,
+            "always_on_rule_bytes": 0,
+            "conditional_rule_bytes": 0,
             "estimated_rule_tokens": 0,
             "discrepancies": discrepancies,
         }
 
+    search_roots = [config_root, gemini_home] + ws_roots
     combined_content = ""
     total_rule_bytes = 0
-    for rf in rule_files:
+    always_on_rule_bytes = 0
+    conditional_rule_bytes = 0
+
+    for rf, is_standalone in rule_entries:
         try:
-            raw_bytes = rf.stat().st_size
-            total_rule_bytes += raw_bytes
-            if raw_bytes > RULE_FILE_BYTE_CAP:
+            raw_text = rf.read_text(encoding="utf-8", errors="ignore")
+            has_fm, fm_scalars, _ = _extract_frontmatter_info(raw_text)
+            if is_standalone and has_fm:
+                discrepancies.append(
+                    {
+                        "type": "standalone_rule_frontmatter_unsupported",
+                        "file": str(rf),
+                        "finding": f"Standalone {rf.name} includes YAML frontmatter, which Antigravity ignores (standalone GEMINI.md/AGENTS.md are always active).",
+                        "remediation": f"Move conditional rules with 'trigger: model_decision' into rules/*.md and keep {rf.name} frontmatter-free.",
+                    }
+                )
+
+            expanded_text = _expand_rule_includes(raw_text, rf, search_roots)
+            expanded_bytes = len(expanded_text.encode("utf-8"))
+            total_rule_bytes += expanded_bytes
+
+            is_conditional = (
+                not is_standalone
+                and has_fm
+                and fm_scalars.get("trigger", "").lower() == "model_decision"
+            )
+            if is_conditional:
+                conditional_rule_bytes += expanded_bytes
+            else:
+                always_on_rule_bytes += expanded_bytes
+
+            if expanded_bytes > RULE_FILE_BYTE_CAP:
                 discrepancies.append(
                     {
                         "type": "rule_file_over_24kb_cap",
                         "file": str(rf),
-                        "finding": f"{rf.name} is {raw_bytes} bytes, exceeding Antigravity's 24,000-byte per-file truncation limit.",
-                        "remediation": f"Prune or split {rf.name} below 24,000 bytes so trailing instructions are not truncated.",
+                        "finding": f"{rf.name} expands to {expanded_bytes} bytes (including @[label](path) includes), exceeding Antigravity's 24,000-byte per-file truncation limit.",
+                        "remediation": f"Prune or split {rf.name} below 24,000 expanded bytes so trailing instructions are not truncated.",
                     }
                 )
-            combined_content += "\n" + rf.read_text(encoding="utf-8", errors="ignore")
+            combined_content += "\n" + expanded_text
         except Exception as exc:
             discrepancies.append(
                 {
@@ -202,13 +788,13 @@ def probe_global_configuration_discrepancies(binaries):
                 }
             )
 
-    est_rule_tokens = round(total_rule_bytes / 4)
+    est_rule_tokens = round(always_on_rule_bytes / 4)
     if est_rule_tokens > AGGREGATE_RULES_TOKEN_BUDGET:
         discrepancies.append(
             {
                 "type": "aggregate_rules_over_token_budget",
-                "finding": f"Global rules estimate ~{est_rule_tokens} tokens, exceeding Antigravity's 20,000-token defaultRulesBudget.",
-                "remediation": "Disclose domain-specific rules behind conditional pointers to prevent automatic demotion.",
+                "finding": f"Always-on rules estimate ~{est_rule_tokens} tokens, exceeding Antigravity's 20,000-token defaultRulesBudget.",
+                "remediation": "Disclose domain-specific rules in rules/*.md with 'trigger: model_decision' to prevent automatic demotion.",
             }
         )
 
@@ -225,7 +811,24 @@ def probe_global_configuration_discrepancies(binaries):
             )
 
     # Check for missing tools that rules require or authorize
-    for tool_name in ["rg", "git", "dotnet", "curl", "python", "uv", "pnpm"]:
+    for tool_name in (
+        "rg",
+        "fd",
+        "jq",
+        "gh",
+        "git",
+        "dotnet",
+        "curl",
+        "python",
+        "python3",
+        "uv",
+        "node",
+        "pnpm",
+        "npm",
+        "cargo",
+        "go",
+        "agy",
+    ):
         if f"`{tool_name}`" in combined_content or f" {tool_name} " in combined_content:
             if tool_name in binaries and not binaries.get(tool_name, {}).get(
                 "installed"
@@ -242,14 +845,17 @@ def probe_global_configuration_discrepancies(binaries):
     return {
         "config_found": True,
         "config_path": str(primary_config_path),
-        "hooks_configured": hooks_config_path.exists(),
+        "hooks_configured": bool(active_hook_files),
+        "hook_files_checked": [str(p) for p in active_hook_files],
         "total_rule_bytes": total_rule_bytes,
+        "always_on_rule_bytes": always_on_rule_bytes,
+        "conditional_rule_bytes": conditional_rule_bytes,
         "estimated_rule_tokens": est_rule_tokens,
         "discrepancies": discrepancies,
     }
 
 
-def run_probe(output_dir=None):
+def run_probe(output_dir=None, workspace_dir=None):
     """Executes the host environment probe and writes a structured summary."""
     sys_info = {
         "os": platform.system(),
@@ -260,11 +866,15 @@ def run_probe(output_dir=None):
 
     py_info = probe_python_environment()
     binaries = probe_host_binaries()
-    config_audit = probe_global_configuration_discrepancies(binaries)
+    surfaces = probe_antigravity_surfaces()
+    config_audit = probe_global_configuration_discrepancies(
+        binaries, workspace_dir=workspace_dir
+    )
 
     summary = {
         "system": sys_info,
         "python": py_info,
+        "antigravity_surfaces": surfaces,
         "binaries": binaries,
         "configuration_audit": config_audit,
     }
@@ -311,5 +921,10 @@ if __name__ == "__main__":
         default=None,
         help="Directory to save host_environment_probe.json",
     )
+    parser.add_argument(
+        "--workspace",
+        default=None,
+        help="Optional workspace directory to audit project-scoped rules, .agents/hooks.json, and custom agents",
+    )
     args = parser.parse_args()
-    run_probe(args.output_dir)
+    run_probe(args.output_dir, workspace_dir=args.workspace)

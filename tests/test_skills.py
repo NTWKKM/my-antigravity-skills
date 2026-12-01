@@ -719,6 +719,179 @@ class TestProbeEnvironment(unittest.TestCase):
                 probe_environment.run_probe(str(nested_out))
             self.assertTrue((nested_out / "host_environment_probe.json").exists())
 
+    def test_probe_antigravity_2_0_rule_budgets_and_includes(self):
+        """Rule audit expands @[label](path) includes, excludes model_decision from defaultRulesBudget, includes enabled plugin/workspace rules, and flags standalone frontmatter."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_home = Path(tmp) / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            rules_dir = cfg_dir / "rules"
+            rules_dir.mkdir(parents=True)
+
+            # 1. @[label](path) include expansion pushes small rule over 24,000-byte cap
+            inc_target = rules_dir / "fragments" / "big_part.txt"
+            inc_target.parent.mkdir(parents=True)
+            inc_target.write_text("X" * 24500, encoding="utf-8")
+            (cfg_dir / "GEMINI.md").write_text(
+                "---\ntrigger: model_decision\n---\n# Header\n@[part](rules/fragments/big_part.txt)\n",
+                encoding="utf-8",
+            )
+
+            # 2. Conditional rule (model_decision) vs always_on rule budget separation
+            # 60,000 bytes (~15,000 tokens) conditional + 32,000 bytes (~8,000 tokens) always-on:
+            # Combined raw > 20,000 tokens, ONLY if conditional were erroneously counted!
+            # Wait: let's make conditional = 60,000 bytes (~15,000 tokens) across 3 conditional files (<24KB each)
+            for idx in range(4):
+                (rules_dir / f"cond_{idx}.md").write_text(
+                    "---\ntrigger: model_decision\ndescription: domain rule\n---\n"
+                    + ("c" * 20000),
+                    encoding="utf-8",
+                )
+            (rules_dir / "always.md").write_text(
+                "---\ntrigger: always_on\n---\n" + ("a" * 4000),
+                encoding="utf-8",
+            )
+
+            # 3. Enabled plugin rule counted, disabled plugin rule skipped, builtin plugin rule exempt
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"plugins": {"off-plug": {"enabled": False}}}),
+                encoding="utf-8",
+            )
+            on_plug = cfg_dir / "plugins" / "on-plug" / "rules"
+            on_plug.mkdir(parents=True)
+            (on_plug.parent / "plugin.json").write_text(
+                '{"name": "on-plug"}', encoding="utf-8"
+            )
+            (on_plug / "AGENTS.md").write_text("p" * 1000, encoding="utf-8")
+
+            off_plug = cfg_dir / "plugins" / "off-plug" / "rules"
+            off_plug.mkdir(parents=True)
+            (off_plug.parent / "plugin.json").write_text(
+                '{"name": "off-plug"}', encoding="utf-8"
+            )
+            (off_plug / "AGENTS.md").write_text("z" * 23000, encoding="utf-8")
+
+            builtin_plug = (
+                tmp_home
+                / ".gemini"
+                / "antigravity"
+                / "builtin"
+                / "plugins"
+                / "core"
+                / "rules"
+            )
+            builtin_plug.mkdir(parents=True)
+            (builtin_plug / "AGENTS.md").write_text("b" * 90000, encoding="utf-8")
+
+            # 4. Workspace rules walking from subdirectory up to git root
+            ws_root = Path(tmp) / "ws"
+            (ws_root / ".git").mkdir(parents=True)
+            (ws_root / "AGENTS.md").write_text("w" * 800, encoding="utf-8")
+            (ws_root / ".agents" / "rules").mkdir(parents=True)
+            (ws_root / ".agents" / "rules" / "team.md").write_text(
+                "t" * 400, encoding="utf-8"
+            )
+            ws_sub = ws_root / "packages" / "web"
+            ws_sub.mkdir(parents=True)
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=str(ws_sub)
+                )
+
+            disc_types = [d["type"] for d in res["discrepancies"]]
+            self.assertIn("rule_file_over_24kb_cap", disc_types)
+            self.assertIn("standalone_rule_frontmatter_unsupported", disc_types)
+            # Conditional rules (~80KB) + builtin (~90KB) + disabled (~23KB) must NOT push always-on budget over 20,000 tokens!
+            self.assertNotIn("aggregate_rules_over_token_budget", disc_types)
+            self.assertGreater(res["conditional_rule_bytes"], 75000)
+            # Always-on includes GEMINI.md expanded (~24.5KB) + always.md (~4KB) + on-plug (~1KB) + ws AGENTS.md (800) + team.md (400) < 80KB (20k tokens)
+            self.assertLess(res["estimated_rule_tokens"], 20000)
+
+    def test_probe_antigravity_2_0_hooks_mcp_and_agents_validation(self):
+        """Probe validates hooks.json event shapes/matchers/plugin placement, mcp_config.json SSE/stdio, and custom agent tool collisions."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_home = Path(tmp) / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "GEMINI.md").write_text("# Global rules\n", encoding="utf-8")
+
+            # Global hooks.json with structural & Antigravity 2.0 matcher issues
+            (cfg_dir / "hooks.json").write_text(
+                json.dumps(
+                    {
+                        "legacy-fmt": {
+                            "PostToolUse": [
+                                {
+                                    "matcher": "replace_file_content|write_to_file",
+                                    "hooks": [{"command": "echo fmt"}],
+                                }
+                            ],
+                            "PreToolUse": [{"command": "echo missing_matcher_wrapper"}],
+                            "PreInvocation": [
+                                {
+                                    "matcher": "*",
+                                    "hooks": [{"command": "echo wrong_grouped"}],
+                                }
+                            ],
+                            "SessionStart": [
+                                {
+                                    "command": 'printf \'{"injectSteps":[{"ephemeralMessage":"hi"}]}\''
+                                }
+                            ],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Native plugin placing hooks.json in hooks/hooks.json instead of root
+            nat_plug = cfg_dir / "plugins" / "native-plug"
+            (nat_plug / ".antigravity-plugin").mkdir(parents=True)
+            (nat_plug / ".antigravity-plugin" / "plugin.json").write_text(
+                '{"name": "native-plug"}', encoding="utf-8"
+            )
+            (nat_plug / "hooks").mkdir(parents=True)
+            (nat_plug / "hooks" / "hooks.json").write_text("{}", encoding="utf-8")
+
+            # mcp_config.json with deprecated /sse transport & missing stdio binary
+            (cfg_dir / "mcp_config.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "legacy-sse": {"url": "https://mcp.example.com/sse"},
+                            "missing-bin": {
+                                "command": "definitely-not-installed-mcp-xyz123"
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Custom agent with built-in read_file collision & legacy view_file reference
+            agents_dir = cfg_dir / "agents"
+            agents_dir.mkdir(parents=True)
+            (agents_dir / "broken-auditor.md").write_text(
+                "---\nname: broken-auditor\ntools:\n  - read_file\n  - view_file\n---\nAudit code.\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies({})
+
+            disc_types = {d["type"] for d in res["discrepancies"]}
+            for expected in (
+                "legacy_only_hook_matcher",
+                "invalid_hook_event_structure",
+                "deprecated_ephemeral_message_hook",
+                "native_plugin_misplaced_hooks_json",
+                "unsupported_mcp_sse_transport",
+                "missing_mcp_command_binary",
+                "agent_builtin_tool_conflict",
+                "agent_legacy_tool_name",
+            ):
+                self.assertIn(expected, disc_types, f"Missing discrepancy {expected}")
+
 
 class TestRepoSafetyAndPackaging(unittest.TestCase):
     def test_plugin_and_skills_json_exist_and_valid(self):
@@ -810,6 +983,40 @@ class TestRepoSafetyAndPackaging(unittest.TestCase):
             / "check_repo_safety.py"
         ).read_bytes()
         self.assertEqual(root_copy, skill_copy)
+
+    def test_antigravity_2_0_docs_and_cli_flags_alignment(self):
+        """Skill docs, remediation archetypes, and README CLI flags must match Antigravity 2.0 contracts."""
+        skill_md = (
+            REPO_ROOT / "skills" / "improve-agent-efficiency" / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        remed_md = (
+            REPO_ROOT
+            / "skills"
+            / "improve-agent-efficiency"
+            / "references"
+            / "remediation_patterns.md"
+        ).read_text(encoding="utf-8")
+        readme_md = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+
+        # PostToolUse matchers in docs must include Antigravity 2.0 edit_file & write_file
+        self.assertNotIn('"replace_file_content|write_to_file"', skill_md)
+        self.assertNotIn('"replace_file_content|write_to_file"', remed_md)
+        self.assertIn("edit_file|write_file", skill_md)
+        self.assertIn("edit_file|write_file", remed_md)
+        self.assertIn("read_file", skill_md)
+        self.assertNotIn("py -3.10", skill_md)
+
+        # Contiguous Archetype 1..8 numbering in remediation_patterns.md
+        for arch_num in range(1, 9):
+            self.assertIn(
+                f"### Archetype {arch_num}:",
+                remed_md,
+                f"Missing Archetype {arch_num} in remediation_patterns.md",
+            )
+
+        # README CLI table must document --conv, --baseline-since, and --include-subagents
+        for flag in ("`--conv`", "`--baseline-since`", "`--include-subagents`"):
+            self.assertIn(flag, readme_md, f"Missing {flag} in README.md")
 
 
 class TestAuditScopingAndAttribution(unittest.TestCase):
@@ -2665,6 +2872,358 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                 d6["tool_breakdown"]["run_command_tokens"],
                 round(len("Command exited with code 0.\n" + ("C" * 400)) / 4),
             )
+
+    def test_antigravity_2_0_read_denial_byteoffset_overwrite_and_telemetry(self):
+        """Antigravity 2.0 read_file denials, ByteOffset, PreToolUse overwrites, task polling loops, async commands, MCP resources, and orchestration telemetry."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            brain = tmp_path / "brain_agy2"
+            cfg = tmp_path / "cfg_agy2"
+            (cfg / "plugins" / "firebase").mkdir(parents=True)
+            (cfg / "plugins" / "firebase" / "plugin.json").write_text(
+                '{"name": "firebase"}', encoding="utf-8"
+            )
+
+            self._write_steps(
+                brain,
+                "agy2-conv-1",
+                [
+                    {
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "created_at": "2026-11-20T10:00:00Z",
+                        "content": "<USER_REQUEST>Run Antigravity 2.0 workflow</USER_REQUEST>",
+                    },
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "created_at": "2026-11-20T10:00:01Z",
+                        "content": "Reads, writes, async commands, MCP resources, and subagents",
+                        "tool_calls": [
+                            {
+                                "id": "r-denied",
+                                "name": "read_file",
+                                "args": {
+                                    "Path": "/cfg/plugins/firebase/skills/fb/SKILL.md"
+                                },
+                            },
+                            {
+                                "id": "r-byteoffset",
+                                "name": "read_file",
+                                "args": {"Path": "/ws/large.log", "ByteOffset": 46080},
+                            },
+                            {
+                                "id": "r-overwritten",
+                                "name": "read_file",
+                                "args": {"Path": "/ws/app.ts"},
+                            },
+                            {
+                                "id": "w-create",
+                                "name": "write_file",
+                                "args": {"Path": "/ws/new.ts", "Content": "export {};"},
+                            },
+                            {
+                                "id": "cmd-bg-notimeout",
+                                "name": "run_command",
+                                "args": {
+                                    "CommandLine": "pnpm build",
+                                    "WaitMsBeforeAsync": 500,
+                                },
+                            },
+                            {
+                                "id": "cmd-daemon",
+                                "name": "run_command",
+                                "args": {
+                                    "CommandLine": "pnpm dev",
+                                    "WaitMsBeforeAsync": 500,
+                                    "IsDaemon": True,
+                                },
+                            },
+                            {
+                                "id": "cmd-timeout",
+                                "name": "run_command",
+                                "args": {
+                                    "CommandLine": "pnpm test",
+                                    "WaitMsBeforeAsync": 5000,
+                                    "NotificationTimeoutSeconds": 60,
+                                },
+                            },
+                            {
+                                "id": "mcp-res-1",
+                                "name": "list_resources",
+                                "args": {"ServerName": "firebase_firebase-mcp-server"},
+                            },
+                            {
+                                "id": "mcp-res-2",
+                                "name": "read_resource",
+                                "args": {
+                                    "ServerName": "firebase_firebase-mcp-server",
+                                    "Uri": "firebase://projects",
+                                },
+                            },
+                            {
+                                "id": "sub-1",
+                                "name": "invoke_subagent",
+                                "args": {
+                                    "TypeName": "research",
+                                    "Role": "Auditor",
+                                    "Prompt": "Check repo",
+                                    "Model": "flash",
+                                    "Workspace": "share",
+                                },
+                            },
+                            {
+                                "id": "wf-1",
+                                "name": "run_workflow",
+                                "args": {"Description": "Fanout"},
+                            },
+                            {
+                                "id": "sw-1",
+                                "name": "swarm",
+                                "args": {"action": "status"},
+                            },
+                        ],
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "r-denied",
+                        "status": "ERROR",
+                        "content": "Blocked by PreToolUse: Bounded Read Guard: denied",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "r-byteoffset",
+                        "status": "DONE",
+                        "content": "chunk2" * 20,
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "r-overwritten",
+                        "status": "DONE",
+                        "content": "Note: A pre-tool hook rewrote the arguments of this tool call (changed: StartLine, EndLine).\n1: const x = 1;",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "w-create",
+                        "status": "DONE",
+                        "content": "Created file.",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "cmd-bg-notimeout",
+                        "status": "DONE",
+                        "content": "Command running in background task t1",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "cmd-daemon",
+                        "status": "DONE",
+                        "content": "Daemon started",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "cmd-timeout",
+                        "status": "DONE",
+                        "content": "Command exited with code 0.\nPASS",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "mcp-res-1",
+                        "status": "DONE",
+                        "content": "[]",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "mcp-res-2",
+                        "status": "DONE",
+                        "content": "{}",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "sub-1",
+                        "status": "DONE",
+                        "content": '{"conversationId":"sub-uuid"}',
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "wf-1",
+                        "status": "DONE",
+                        "content": "ok",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "sw-1",
+                        "status": "DONE",
+                        "content": "ok",
+                    },
+                    # Turn steps polling manage_task(Action="status") consecutively
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "created_at": "2026-11-20T10:00:05Z",
+                        "content": "Polling status 1",
+                        "tool_calls": [
+                            {
+                                "name": "manage_task",
+                                "args": {"Action": "status", "TaskId": "t1"},
+                            }
+                        ],
+                    },
+                    {"type": "GENERIC", "source": "MODEL", "content": "running"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "created_at": "2026-11-20T10:00:07Z",
+                        "content": "Polling status 2",
+                        "tool_calls": [
+                            {
+                                "name": "manage_task",
+                                "args": {"Action": "status", "TaskId": "t1"},
+                            }
+                        ],
+                    },
+                    {"type": "GENERIC", "source": "MODEL", "content": "done"},
+                ],
+            )
+
+            data = self._run_with_brain(tmp_path / "out", brain, config_dir=cfg)
+
+            # Denied read_file excluded from file_views & skill_read; ByteOffset & hook-overwritten read_file are bounded!
+            self.assertEqual(data["file_views"], 2)
+            self.assertEqual(data["unbounded_views"], 0)
+            self.assertEqual(
+                data["customization_usage"]["plugins"]["firebase"]["skill_read"], 0
+            )
+            # list_resources + read_resource on firebase_firebase-mcp-server credited to MCP & parent plugin!
+            self.assertEqual(
+                data["customization_usage"]["plugins"]["firebase"]["mcp"], 2
+            )
+            self.assertEqual(data["hook_overwrites"]["total"], 1)
+            self.assertEqual(data["file_write_modes"], data["write_to_file_modes"])
+            self.assertEqual(data["file_write_modes"]["create"], 1)
+
+            # Polling loop & async command hygiene
+            self.assertEqual(data["polling_loops"]["total_status_polls"], 2)
+            self.assertEqual(data["polling_loops"]["consecutive_loop_events"], 1)
+            self.assertEqual(data["polling_loops"]["conversations_with_loops"], 1)
+            self.assertEqual(data["async_command_hygiene"]["daemon_calls"], 1)
+            self.assertEqual(
+                data["async_command_hygiene"]["background_without_timeout_calls"], 1
+            )
+            self.assertEqual(
+                data["async_command_hygiene"]["with_notification_timeout_calls"], 1
+            )
+
+            # Orchestration telemetry
+            orch = data["orchestration_telemetry"]
+            self.assertEqual(orch["subagent_invocations"], 1)
+            self.assertEqual(orch["subagents_by_model"].get("flash"), 1)
+            self.assertEqual(orch["subagents_by_workspace"].get("share"), 1)
+            self.assertEqual(orch["workflow_runs"], 1)
+            self.assertEqual(orch["swarm_calls"], 1)
+
+    def test_antigravity_2_0_customization_discovery_manifests_and_builtin(self):
+        """Customization discovery supports skills.json/plugins.json (entries/inherits/include_only/exclude), .antigravity-plugin, config.json empty-dict fallback, plugin skills, and /builtin/skills/."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = tmp_path / "cfg"
+            cfg.mkdir(parents=True)
+
+            # 1. config.json empty dict {"default-off": {}} must fall back to plugin.json {"disabled": true}
+            (cfg / "config.json").write_text(
+                json.dumps({"plugins": {"default-off": {}}}), encoding="utf-8"
+            )
+            p_off = cfg / "plugins" / "default-off"
+            p_off.mkdir(parents=True)
+            (p_off / "plugin.json").write_text('{"disabled": true}', encoding="utf-8")
+
+            # 2. Native plugin with .antigravity-plugin/plugin.json and bundled skill
+            p_ag = cfg / "plugins" / "ag-native"
+            (p_ag / ".antigravity-plugin").mkdir(parents=True)
+            (p_ag / ".antigravity-plugin" / "plugin.json").write_text(
+                '{"name": "ag-native"}', encoding="utf-8"
+            )
+            (p_ag / "skills" / "bundled-helper").mkdir(parents=True)
+            (p_ag / "skills" / "bundled-helper" / "SKILL.md").write_text(
+                "---\nname: bundled-helper\ndescription: helper\n---\n",
+                encoding="utf-8",
+            )
+
+            # 3. skills.json with inherits + entries + include_only + exclude
+            shared_skills = tmp_path / "shared_skills"
+            for sname in ("keep-skill", "skip-skill", "exp-alpha"):
+                (shared_skills / sname).mkdir(parents=True)
+                (shared_skills / sname / "SKILL.md").write_text(
+                    f"---\nname: {sname}\ndescription: d\n---\n", encoding="utf-8"
+                )
+            inherited_manifest = tmp_path / "base_skills.json"
+            inherited_manifest.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": str(shared_skills),
+                                "include_only": ["keep-skill", "exp-alpha"],
+                                "exclude": ["exp-.*"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (cfg / "skills.json").write_text(
+                json.dumps({"inherits": [{"path": str(inherited_manifest)}]}),
+                encoding="utf-8",
+            )
+
+            # 4. Builtin skill under antigravity_dir/builtin/skills/
+            ag_data_dir = tmp_path / "ag_data"
+            builtin_skill = ag_data_dir / "builtin" / "skills" / "agy-customizations"
+            builtin_skill.mkdir(parents=True)
+            (builtin_skill / "SKILL.md").write_text(
+                "---\nname: agy-customizations\ndescription: builtin\n---\n",
+                encoding="utf-8",
+            )
+
+            # 5. Workspace .agents/skills.json discovery
+            ws_root = tmp_path / "ws_proj"
+            (ws_root / ".git").mkdir(parents=True)
+            (ws_root / "tools" / "skills" / "ws-only-skill").mkdir(parents=True)
+            (ws_root / "tools" / "skills" / "ws-only-skill" / "SKILL.md").write_text(
+                "---\nname: ws-only-skill\ndescription: ws\n---\n", encoding="utf-8"
+            )
+            (ws_root / ".agents").mkdir(parents=True)
+            (ws_root / ".agents" / "skills.json").write_text(
+                json.dumps({"entries": [{"path": "tools/skills"}]}), encoding="utf-8"
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg,
+                antigravity_dir=ag_data_dir,
+                workspace_dirs=[ws_root],
+            )
+            self.assertFalse(inst["plugins"]["default-off"]["enabled"])
+            self.assertTrue(inst["plugins"]["ag-native"]["enabled"])
+            self.assertIn("bundled-helper", inst["skills"])
+            self.assertEqual(inst["skill_to_plugin"].get("bundled-helper"), "ag-native")
+            self.assertIn("keep-skill", inst["skills"])
+            self.assertNotIn("skip-skill", inst["skills"])
+            self.assertNotIn("exp-alpha", inst["skills"])
+            self.assertIn("ws-only-skill", inst["skills"])
+            self.assertTrue(inst["skills"]["agy-customizations"]["enabled"])
+            self.assertTrue(inst["skills"]["agy-customizations"].get("builtin"))
 
 
 if __name__ == "__main__":

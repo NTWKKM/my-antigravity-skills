@@ -64,15 +64,20 @@ In standard mode, the root object also includes `include_subagents`, `interactiv
   - `inline_failures_by_class`: `{ "missing_dependency": N, "syntax_shell_parse": N, "runtime_exception": N, "assertion_or_logic": N, "other_failure": N }`.
   - `missing_dependency_details`: `{ "by_repo": { "<repo>": N }, "by_conv": { "<conv_id>": N } }`.
 - **File Viewing, Editing Hygiene & Tool Telemetry (Legacy + Antigravity 2.0 Parity)**:
-  - `file_views`, `unbounded_views`, `unbounded_view_pct`, `unbounded_view_tokens`, `bounded_view_tokens` (counts both `read_file` and `view_file`).
+  - `file_views`, `unbounded_views`, `unbounded_view_pct`, `unbounded_view_tokens`, `bounded_view_tokens` (counts both `read_file` and `view_file`; excludes `PreToolUse`-denied reads, and treats `ByteOffset` pagination and `PreToolUse` `overwrite`-bounded reads as bounded).
   - `file_view_overlap`: `{ "total_unmodified_lines", "unique_unmodified_lines", "unmodified_overlap_pct", "total_gross_lines", "unique_gross_lines", "gross_overlap_pct" }`.
-  - `write_to_file_modes`: `{ "overwrite": N, "create": N, "append": N }` (counts both `write_file` and `write_to_file`).
-  - `tool_call_counts`: Complete per-tool invocation map across all tools (`read_file`, `view_file`, `write_file`, `write_to_file`, `edit_file`, `replace_file_content`, `multi_replace_file_content`, `run_command`, `call_mcp_tool`, `invoke_subagent`, `run_workflow`, `swarm`, etc.), plus `total_tool_calls`.
-  - `surgical_edits` (`edit_file` + `replace_file_content` + `multi_replace_file_content`) and `surgical_edit_ratio_pct` (`surgical_edits / (surgical_edits + write_to_file_modes.overwrite) * 100`).
-- **`PreToolUse` Hook Denial Telemetry (`hook_denials`)**:
-  - `total`: Total tool calls denied by `PreToolUse` hooks (excluded from true runtime command `failures`).
-  - `per_100_tool_calls`: `total / total_tool_calls * 100`.
-  - `by_guard`: Counts grouped by guard prefix (e.g., `Git Worktree Boundary`, `Bounded Read Guard`, `Missing Python Dependency`, `Local Module API`, `Surgical Diff Guard`, `Polling Loop Guard`).
+  - `file_write_modes` (and backward-compatible alias `write_to_file_modes`): `{ "overwrite": N, "create": N, "append": N }` (counts both `write_file` and `write_to_file`).
+  - `tool_call_counts`: Complete per-tool invocation map across all tools (`read_file`, `view_file`, `write_file`, `write_to_file`, `edit_file`, `replace_file_content`, `multi_replace_file_content`, `run_command`, `manage_task`, `call_mcp_tool`, `list_resources`, `read_resource`, `invoke_subagent`, `run_workflow`, `swarm`, etc.), plus `total_tool_calls`.
+  - `surgical_edits` (`edit_file` + `replace_file_content` + `multi_replace_file_content`) and `surgical_edit_ratio_pct` (`surgical_edits / (surgical_edits + file_write_modes.overwrite) * 100`).
+- **`PreToolUse` Hook Denials & Overwrites (`hook_denials`, `hook_overwrites`)**:
+  - `hook_denials.total`: Total tool calls denied by `PreToolUse` hooks (excluded from true runtime command `failures`, `file_views`, and `customization_usage`).
+  - `hook_denials.per_100_tool_calls`: `total / total_tool_calls * 100`.
+  - `hook_denials.by_guard`: Counts grouped by guard prefix (e.g., `Git Worktree Boundary`, `Bounded Read Guard`, `Missing Python Dependency`, `Local Module API`, `Surgical Diff Guard`, `Polling Loop Guard`).
+  - `hook_overwrites`: `{ "total": N, "by_tool": { "<tool>": N } }` tracking `PreToolUse` `overwrite` argument rewrites reported in tool-result headers.
+- **Antigravity 2.0 Async, Task Polling & Orchestration Telemetry (`polling_loops`, `async_command_hygiene`, `orchestration_telemetry`)**:
+  - `polling_loops`: `{ "total_status_polls": N, "consecutive_loop_events": N, "conversations_with_loops": N }` detecting consecutive `manage_task(Action="status")` or `command_status` polling instead of reactive wakeup.
+  - `async_command_hygiene`: `{ "daemon_calls": N, "with_notification_timeout_calls": N, "background_without_timeout_calls": N }` auditing `IsDaemon`, `WaitMsBeforeAsync`, and `NotificationTimeoutSeconds` on `run_command`.
+  - `orchestration_telemetry`: `{ "subagent_invocations": N, "subagents_by_model": {...}, "subagents_by_workspace": {...}, "subagents_by_type": {...}, "workflow_runs": N, "swarm_calls": N }`.
 - **Cache-Drift & Context Hygiene Diagnostics (`cache_drift_diagnostics`)**:
   - `compactions_total`: Total `# Resuming from a compaction` checkpoints.
   - `convs_with_compaction`: Conversations containing at least one compaction.
@@ -80,12 +85,12 @@ In standard mode, the root object also includes `include_subagents`, `interactiv
   - `model_switches_total` & `convs_with_model_switch`: Mid-conversation `<USER_SETTINGS_CHANGE>` `Model Selection` switches (excludes initial `from None to <model>` selection).
   - `persistent_hook_system_messages`: `{ "count", "tokens", "per_conv", "tokens_per_conv" }` for `SYSTEM_MESSAGE` injections from `PreInvocation` hooks (`[CONTRACT DIARY:`, `[ACTIVE WORKSPACE:`, `[ZERO-SLASH MANDATE:`).
 - **4-Channel Customization Usage Attribution (`customization_usage`)**:
-  - Zero top-N truncation, excluding audit sessions by default. Discovers installed customizations from `~/.gemini/config/config.json`, `~/.gemini/config/plugins/` (plugin `plugin.json` manifests, CLI declarations in `plugin.json`/`auth.json`, bundled `*mcp*.json` configs, and plugin-bundled `agents/`), `~/.gemini/config/mcp_config.json`, `~/.gemini/config/skills/*/SKILL.md`, and `~/.gemini/config/agents/*.md` — entries discovered from `~/.gemini/config/plugins/` produce report records alongside `config.json` entries.
+  - Zero top-N truncation, excluding audit sessions by default. Discovers installed customizations from `~/.gemini/config/config.json` (falling back cleanly to plugin manifest `"disabled"` when `enabled` is unset), `~/.gemini/config/plugins/` (`plugin.json`, `.antigravity-plugin/plugin.json`, `.gemini-plugin/plugin.json`, CLI declarations in `plugin.json`/`auth.json`, bundled `*mcp*.json` configs, plugin-bundled `skills/` and `agents/`), `skills.json` & `plugins.json` (`entries`, `inherits`, `include_only`, `exclude`) globally and across workspace `.agents/` (`.agent/`, `_agents/`, `_agent/`) directories, `~/.gemini/config/mcp_config.json`, `~/.gemini/config/skills/*/SKILL.md`, `~/.gemini/config/agents/*.md`, and built-in skills under `<antigravity_dir>/builtin/skills/` (`"builtin": true`).
   - Top-level maps: `plugins`, `skills`, `mcp_servers`, `agents`.
-  - Each item reports `{ "enabled": Bool, "total": N, "skill_read": N, "cli_or_script": N, "mcp": N, "agent": N, "conversations": N }`:
-    1. `skill_read`: `read_file`/`view_file` reads of `/plugins/<plugin>/.../SKILL.md` or `/skills/<skill>/SKILL.md`.
+  - Each item reports `{ "enabled": Bool, "total": N, "skill_read": N, "cli_or_script": N, "mcp": N, "agent": N, "conversations": N }` (plus `"builtin": true` for built-in skills):
+    1. `skill_read`: `read_file`/`view_file` reads of `/plugins/<plugin>/.../SKILL.md`, `/skills/<skill>/SKILL.md`, or `/builtin/skills/<skill>/SKILL.md`.
     2. `cli_or_script`: `run_command` invocations of CLI-backed plugins (`gdocs`, `gdrive`, `gsheets`, `gcalendar`, `gslides`, `coderabbit`/`cr`, `firebase`, `claude-9arm`, plus plugin-manifest CLIs) or `/skills/<skill>/` scripts.
-    3. `mcp`: `call_mcp_tool` calls by `ServerName` (also attributing plugin-owned MCP servers like `firebase-mcp-server` to their parent plugin).
+    3. `mcp`: `call_mcp_tool`, `list_resources`, and `read_resource` calls by `ServerName` (attributing both `<server>` and `<plugin>_<server>` namespaced servers to their parent plugin).
     4. `agent`: `invoke_subagent` calls by `TypeName` for both custom agents and plugin-bundled agents.
 - **Token Decomposition**:
   - `total_tokens`, `prompt_tokens`, `response_tokens`, `tool_tokens`, `system_tokens`.
