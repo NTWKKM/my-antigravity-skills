@@ -3501,6 +3501,245 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             self.assertIn("rule_include_expansion_limit_exceeded", disc_types)
             self.assertNotIn("rule_file_over_24kb_cap", disc_types)
             self.assertEqual(res["always_on_rule_bytes"], 0)
+            self.assertTrue(res["rule_totals_incomplete"])
+            self.assertIn(str(cfg_dir / "GEMINI.md"), res["incomplete_rule_files"])
+
+    def test_glob_match_literal_star_in_text(self):
+        """_glob_match must treat '*' in pattern as a wildcard even when text contains literal '*'."""
+        for mod in (audit_trajectories, probe_environment):
+            self.assertTrue(mod._glob_match("exp-alpha", "exp-*"))
+            self.assertTrue(mod._glob_match("a*xb", "a*b"))
+            self.assertTrue(mod._glob_match("a*b", "a*b"))
+            self.assertFalse(mod._glob_match("a*xc", "a*b"))
+
+    def test_custom_plugin_skill_paths_and_qualified_mcp_alias(self):
+        """Plugin skills outside /plugins/ attribute to plugin:skill via discovered paths, and qualified MCP aliases credit enabled server rows."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = tmp_path / "cfg"
+            custom_plug = tmp_path / "opt" / "custom" / "demo"
+            (custom_plug / ".antigravity-plugin").mkdir(parents=True)
+            (custom_plug / ".antigravity-plugin" / "plugin.json").write_text(
+                json.dumps({"name": "demo"}), encoding="utf-8"
+            )
+            (custom_plug / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"search": {"command": "npx"}}}),
+                encoding="utf-8",
+            )
+            helper_dir = custom_plug / "skills" / "helper"
+            (helper_dir / "scripts").mkdir(parents=True)
+            (helper_dir / "SKILL.md").write_text("# Helper\n", encoding="utf-8")
+            (helper_dir / "scripts" / "run.py").write_text(
+                "print('ok')\n", encoding="utf-8"
+            )
+
+            # Register via native plugin marker file path in plugins.json
+            cfg.mkdir(parents=True)
+            (cfg / "plugins.json").write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": str(
+                                    custom_plug / ".antigravity-plugin" / "plugin.json"
+                                )
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(config_dir=cfg)
+            self.assertIn("demo", inst["plugins"])
+            self.assertIn("demo:helper", inst["skills"])
+            self.assertIn("search", inst["mcp_servers"])
+            self.assertTrue(inst["mcp_servers"]["search"]["enabled"])
+
+            # Script invocation under custom plugin skill path attributes to demo:helper,
+            # while unrelated standalone helper stays 'helper'.
+            self.assertEqual(
+                audit_trajectories.extract_command_script_targets(
+                    f"python3 {helper_dir / 'scripts' / 'run.py'}",
+                    skill_paths=inst["skill_paths"],
+                ),
+                [("skills", "demo:helper")],
+            )
+            self.assertEqual(
+                audit_trajectories.extract_command_script_targets(
+                    "python3 /unrelated/skills/helper/scripts/run.py",
+                    skill_paths=inst["skill_paths"],
+                ),
+                [("skills", "helper")],
+            )
+
+            # End-to-end conversation parse + aggregation: read_file, script, qualified MCP alias, and float('inf') wait_ms
+            brain_dir = tmp_path / "brain"
+            conv_dir = brain_dir / "conv-1" / ".system_generated" / "logs"
+            conv_dir.mkdir(parents=True)
+            steps = [
+                {
+                    "type": "user_input",
+                    "timestamp": "2026-12-01T10:00:00Z",
+                    "content": "run demo",
+                },
+                {
+                    "type": "agent_response",
+                    "timestamp": "2026-12-01T10:00:01Z",
+                    "tool_calls": [
+                        {
+                            "name": "read_file",
+                            "args": {"Path": str(helper_dir / "SKILL.md")},
+                        },
+                        {
+                            "name": "read_file",
+                            "args": {"Path": "/unrelated/skills/helper/SKILL.md"},
+                        },
+                        {
+                            "name": "call_mcp_tool",
+                            "args": {"ServerName": "demo_search", "ToolName": "q"},
+                        },
+                        {
+                            "name": "call_mcp_tool",
+                            "args": {"ServerName": "unknown_srv", "ToolName": "q"},
+                        },
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": "echo ok",
+                                "WaitMsBeforeAsync": float("inf"),
+                            },
+                        },
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": "echo ok2",
+                                "WaitMsBeforeAsync": 500,
+                            },
+                        },
+                    ],
+                },
+            ]
+            (conv_dir / "transcript_full.jsonl").write_text(
+                "\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8"
+            )
+
+            convs, _ = audit_trajectories.parse_conversations(
+                brain_dirs=[brain_dir],
+                candidate_repos={},
+                cli_to_plugin=inst["cli_to_plugin"],
+                mcp_server_names=list(inst["mcp_servers"].keys()),
+                skill_paths=inst["skill_paths"],
+            )
+            self.assertEqual(len(convs), 1)
+            self.assertEqual(convs[0]["bg_without_timeout_cmd_calls"], 1)
+
+            usage = audit_trajectories.aggregate_customization_usage(convs, inst)
+            self.assertEqual(usage["skills"]["demo:helper"]["skill_read"], 1)
+            self.assertEqual(usage["skills"]["helper"]["skill_read"], 1)
+            self.assertEqual(usage["mcp_servers"]["search"]["mcp"], 1)
+            self.assertTrue(usage["mcp_servers"]["search"]["enabled"])
+            self.assertNotIn("demo_search", usage["mcp_servers"])
+            self.assertEqual(usage["mcp_servers"]["unknown_srv"]["mcp"], 1)
+            self.assertFalse(usage["mcp_servers"]["unknown_srv"]["enabled"])
+            self.assertEqual(usage["plugins"]["demo"]["mcp"], 1)
+            self.assertEqual(usage["plugins"]["demo"]["skill_read"], 1)
+
+    def test_manifest_inheritance_shared_budget_cache_and_malformed_fields(self):
+        """Manifest inheritance shares a traversal budget, caches sibling DAG manifests with independent filters, and reports malformed fields."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+
+            # Shared leaf manifest with two plugins; two sibling branches apply different include_only filters
+            plugs_root = tmp_path / "plugs"
+            for name in ("alpha", "beta"):
+                p = plugs_root / name
+                p.mkdir(parents=True)
+                (p / "plugin.json").write_text(
+                    json.dumps({"name": name}), encoding="utf-8"
+                )
+            shared_m = tmp_path / "shared.json"
+            shared_m.write_text(
+                json.dumps({"entries": [{"path": str(plugs_root)}]}),
+                encoding="utf-8",
+            )
+            root_m = tmp_path / "root.json"
+            root_m.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {"path": str(shared_m), "include_only": ["alpha"]},
+                            {"path": str(shared_m), "include_only": ["beta"]},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            for mod in (audit_trajectories, probe_environment):
+                dirs = mod._collect_json_manifest_dirs(
+                    root_m, marker_relpaths=mod.NATIVE_PLUGIN_MANIFEST_RELPATHS
+                )
+                self.assertEqual([d.name for d in dirs], ["alpha", "beta"])
+
+            # Budget exhaustion in probe_environment reports a distinct discrepancy
+            discs = []
+            probe_environment._collect_json_manifest_dirs(
+                root_m,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                discrepancies=discs,
+                max_visits=2,
+            )
+            self.assertIn(
+                "manifest_inheritance_limit_exceeded",
+                [d["type"] for d in discs],
+            )
+
+            # Malformed inherits / entries in plugins.json record discrepancies and do not crash run_probe
+            (cfg_dir / "plugins.json").write_text(
+                json.dumps({"inherits": 123, "entries": "not-a-list"}),
+                encoding="utf-8",
+            )
+            (cfg_dir / "GEMINI.md").write_text("# Ok\n", encoding="utf-8")
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                probe_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            invalid_discs = [
+                d
+                for d in probe_res["discrepancies"]
+                if d["type"] == "invalid_manifest_field"
+            ]
+            self.assertEqual(len(invalid_discs), 2)
+
+    def test_probe_raw_include_larger_than_cap_expands_under_cap(self):
+        """Raw include text > 24KB that expands to < 24KB must not be flagged as rule_file_over_24kb_cap."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_home = Path(tmp) / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            inc_dir = cfg_dir / "inc"
+            inc_dir.mkdir(parents=True)
+
+            (inc_dir / "tiny.md").write_text("hi", encoding="utf-8")
+            # Raw file is > 25,000 bytes due to a long @[label](inc/tiny.md) directive, but expands to 2 bytes
+            long_label = "x" * 25000
+            (inc_dir / "wrapper.md").write_text(
+                f"@[{long_label}](inc/tiny.md)", encoding="utf-8"
+            )
+            (cfg_dir / "GEMINI.md").write_text(
+                "@[wrap](inc/wrapper.md)", encoding="utf-8"
+            )
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies({})
+
+            disc_types = [d["type"] for d in res["discrepancies"]]
+            self.assertNotIn("rule_file_over_24kb_cap", disc_types)
+            self.assertEqual(res["always_on_rule_bytes"], 2)
+            self.assertFalse(res["rule_totals_incomplete"])
 
 
 if __name__ == "__main__":

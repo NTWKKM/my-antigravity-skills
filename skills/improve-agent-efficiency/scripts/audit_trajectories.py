@@ -714,10 +714,36 @@ def _tokenize_shell_segment(segment):
     return tokens
 
 
-def extract_command_script_targets(cmd_str):
+def _normalize_skill_path(path_str):
+    if not path_str:
+        return ""
+    norm = os.path.normpath(str(path_str)).replace("\\", "/")
+    if norm != "/":
+        norm = norm.rstrip("/")
+    return norm
+
+
+def _match_discovered_skill_path(path_str, sorted_skill_paths):
+    if not path_str or not sorted_skill_paths:
+        return None
+    cand_norm = _normalize_skill_path(path_str)
+    if not cand_norm:
+        return None
+    for sdir_norm, qname in sorted_skill_paths:
+        if cand_norm == sdir_norm or cand_norm.startswith(sdir_norm + "/"):
+            return qname
+    return None
+
+
+def extract_command_script_targets(cmd_str, skill_paths=None):
     """Return ('skills'|'plugins', name) tuples for scripts invoked in executable or interpreter-operand position."""
     if not cmd_str or not isinstance(cmd_str, str):
         return []
+    sorted_skill_paths = (
+        sorted(skill_paths.items(), key=lambda kv: len(kv[0]), reverse=True)
+        if skill_paths
+        else ()
+    )
     cleaned = _strip_heredoc_bodies(cmd_str)
     targets = []
     for segment in _split_shell_segments(cleaned):
@@ -748,8 +774,10 @@ def extract_command_script_targets(cmd_str):
             # Candidate 1: script path directly in executable position
             cand_path = None
             tok_posix = tok.replace("\\", "/")
-            if SKILL_SCRIPT_PATH_RE.search(tok_posix) or PLUGIN_SCRIPT_PATH_RE.search(
-                tok_posix
+            if (
+                _match_discovered_skill_path(tok_posix, sorted_skill_paths)
+                or SKILL_SCRIPT_PATH_RE.search(tok_posix)
+                or PLUGIN_SCRIPT_PATH_RE.search(tok_posix)
             ):
                 cand_path = tok_posix
             elif base in SCRIPT_INTERPRETERS:
@@ -797,17 +825,23 @@ def extract_command_script_targets(cmd_str):
                     cand_path = tokens[j].replace("\\", "/")
 
             if cand_path:
-                m_psp = PLUGIN_SKILL_SCRIPT_PATH_RE.search(cand_path)
-                if m_psp:
-                    targets.append(("skills", f"{m_psp.group(1)}:{m_psp.group(2)}"))
+                matched_skill = _match_discovered_skill_path(
+                    cand_path, sorted_skill_paths
+                )
+                if matched_skill:
+                    targets.append(("skills", matched_skill))
                 else:
-                    m_pp = PLUGIN_SCRIPT_PATH_RE.search(cand_path)
-                    if m_pp:
-                        targets.append(("plugins", m_pp.group(1)))
+                    m_psp = PLUGIN_SKILL_SCRIPT_PATH_RE.search(cand_path)
+                    if m_psp:
+                        targets.append(("skills", f"{m_psp.group(1)}:{m_psp.group(2)}"))
                     else:
-                        m_sp = SKILL_SCRIPT_PATH_RE.search(cand_path)
-                        if m_sp:
-                            targets.append(("skills", m_sp.group(1)))
+                        m_pp = PLUGIN_SCRIPT_PATH_RE.search(cand_path)
+                        if m_pp:
+                            targets.append(("plugins", m_pp.group(1)))
+                        else:
+                            m_sp = SKILL_SCRIPT_PATH_RE.search(cand_path)
+                            if m_sp:
+                                targets.append(("skills", m_sp.group(1)))
             break
     return targets
 
@@ -820,12 +854,12 @@ def _glob_match(text, pattern):
     t_len = len(text)
     p_len = len(pattern)
     while ti < t_len:
-        if pi < p_len and (pattern[pi] == "?" or pattern[pi] == text[ti]):
-            ti += 1
-            pi += 1
-        elif pi < p_len and pattern[pi] == "*":
+        if pi < p_len and pattern[pi] == "*":
             star_pi = pi
             star_ti = ti
+            pi += 1
+        elif pi < p_len and (pattern[pi] == "?" or pattern[pi] == text[ti]):
+            ti += 1
             pi += 1
         elif star_pi != -1:
             pi = star_pi + 1
@@ -873,24 +907,80 @@ def _has_customization_marker(target_dir, marker_relpaths):
     return any((target_dir / rel).is_file() for rel in marker_relpaths)
 
 
+MAX_MANIFEST_VISITS = 64
+
+
+def _normalize_manifest_entry_dir(ent_path, marker_relpaths):
+    """Normalize a manifest entry path to its customization directory, handling marker files."""
+    if ent_path is None or not ent_path.exists():
+        return None
+    if ent_path.is_dir():
+        return ent_path
+    if ent_path.is_file() and marker_relpaths:
+        ent_parts = ent_path.parts
+        ordered_markers = sorted(
+            (Path(rel).parts for rel in marker_relpaths if rel),
+            key=len,
+            reverse=True,
+        )
+        for rel_parts in ordered_markers:
+            if len(ent_parts) >= len(rel_parts) and tuple(
+                p.lower() for p in ent_parts[-len(rel_parts) :]
+            ) == tuple(p.lower() for p in rel_parts):
+                root = ent_path
+                for _ in rel_parts:
+                    root = root.parent
+                return root
+    return None
+
+
 def _collect_json_manifest_dirs(
     manifest_file,
     fallback_root=None,
     marker_relpaths=None,
     _visited=None,
     _depth=0,
+    _state=None,
+    max_visits=MAX_MANIFEST_VISITS,
 ):
     """Resolve child customization directories declared in skills.json or plugins.json."""
-    if _depth > 8 or not manifest_file.exists() or not manifest_file.is_file():
+    if _state is None:
+        _state = {
+            "visits": 0,
+            "max_visits": max_visits,
+            "budget_exceeded": False,
+            "cache": {},
+        }
+    if (
+        _depth > 8
+        or _state["budget_exceeded"]
+        or not manifest_file.exists()
+        or not manifest_file.is_file()
+    ):
         return []
-    visited = set(_visited or ())
+    if _state["visits"] >= _state["max_visits"]:
+        _state["budget_exceeded"] = True
+        return []
+    _state["visits"] += 1
+
+    active_visited = set(_visited or ())
     try:
         resolved_mf = str(manifest_file.resolve())
     except OSError:
         resolved_mf = str(manifest_file)
-    if resolved_mf in visited:
+    if resolved_mf in active_visited:
+        _state["hit_cycle"] = True
         return []
-    visited.add(resolved_mf)
+
+    cache_key = (
+        resolved_mf,
+        str(fallback_root) if fallback_root is not None else "",
+        tuple(marker_relpaths or ()),
+    )
+    if cache_key in _state["cache"]:
+        return list(_state["cache"][cache_key])
+
+    active_visited.add(resolved_mf)
 
     try:
         data = json.loads(manifest_file.read_text(encoding="utf-8", errors="ignore"))
@@ -899,8 +989,14 @@ def _collect_json_manifest_dirs(
     if not isinstance(data, dict):
         return []
 
+    prev_hit_cycle = _state.get("hit_cycle", False)
+    _state["hit_cycle"] = False
     discovered = []
-    for inh in data.get("inherits") or []:
+    raw_inherits = data.get("inherits")
+    inherits_list = raw_inherits if isinstance(raw_inherits, list) else []
+    for inh in inherits_list:
+        if _state["budget_exceeded"]:
+            break
         if not isinstance(inh, dict):
             continue
         inh_path = _resolve_manifest_path(
@@ -914,8 +1010,10 @@ def _collect_json_manifest_dirs(
             inh_path,
             fallback_root=fallback_root,
             marker_relpaths=marker_relpaths,
-            _visited=visited,
+            _visited=active_visited,
             _depth=_depth + 1,
+            _state=_state,
+            max_visits=max_visits,
         ):
             cname = child_dir.name
             if inc_only and not _matches_any_pattern(cname, inc_only):
@@ -925,12 +1023,15 @@ def _collect_json_manifest_dirs(
             discovered.append(child_dir)
 
     top_exclude = data.get("exclude")
-    for ent in data.get("entries") or []:
+    raw_entries = data.get("entries")
+    entries_list = raw_entries if isinstance(raw_entries, list) else []
+    for ent in entries_list:
         if not isinstance(ent, dict):
             continue
-        ent_dir = _resolve_manifest_path(
+        ent_raw = _resolve_manifest_path(
             ent.get("path"), manifest_file, fallback_root=fallback_root
         )
+        ent_dir = _normalize_manifest_entry_dir(ent_raw, marker_relpaths)
         if ent_dir is None or not ent_dir.exists() or not ent_dir.is_dir():
             continue
         inc_only = ent.get("include_only")
@@ -1018,6 +1119,14 @@ def _collect_json_manifest_dirs(
                     seen_ent.add(rc)
                     discovered.append(cand_dir)
 
+    subtree_hit_cycle = _state.get("hit_cycle", False)
+    if (
+        not _state["budget_exceeded"]
+        and not subtree_hit_cycle
+        and (not inherits_list or _depth < 8)
+    ):
+        _state["cache"][cache_key] = list(discovered)
+    _state["hit_cycle"] = prev_hit_cycle or subtree_hit_cycle
     return discovered
 
 
@@ -1035,8 +1144,10 @@ def discover_installed_customizations(
     mcp_servers = {}
     agents = {}
     mcp_to_plugin = dict(KNOWN_PLUGIN_MCP_PREFIXES)
+    mcp_alias_to_server = {}
     agent_to_plugin = {}
     skill_to_plugin = {}
+    skill_paths = {}
     cli_to_plugin = {}
 
     for pname, clis in KNOWN_PLUGIN_CLIS.items():
@@ -1171,6 +1282,7 @@ def discover_installed_customizations(
                 for sname, scfg in (mdata.get("mcpServers") or {}).items():
                     mcp_to_plugin[sname] = pname
                     mcp_to_plugin[f"{pname}_{sname}"] = pname
+                    mcp_alias_to_server[f"{pname}_{sname}"] = sname
                     if sname not in mcp_servers:
                         mcp_servers[sname] = {
                             "enabled": p_enabled
@@ -1187,6 +1299,15 @@ def discover_installed_customizations(
             for smd in sorted(p_skills_dir.glob("*/SKILL.md")):
                 qname = f"{pname}:{smd.parent.name}"
                 skill_to_plugin[qname] = pname
+                raw_sdir = _normalize_skill_path(smd.parent)
+                if raw_sdir:
+                    skill_paths[raw_sdir] = qname
+                try:
+                    res_sdir = _normalize_skill_path(smd.parent.resolve())
+                    if res_sdir:
+                        skill_paths[res_sdir] = qname
+                except OSError:
+                    pass
                 if qname not in skills:
                     skills[qname] = {"enabled": p_enabled}
 
@@ -1269,8 +1390,10 @@ def discover_installed_customizations(
         "mcp_servers": mcp_servers,
         "agents": agents,
         "mcp_to_plugin": mcp_to_plugin,
+        "mcp_alias_to_server": mcp_alias_to_server,
         "agent_to_plugin": agent_to_plugin,
         "skill_to_plugin": skill_to_plugin,
+        "skill_paths": skill_paths,
         "cli_to_plugin": cli_to_plugin,
     }
 
@@ -1280,6 +1403,7 @@ def aggregate_customization_usage(conv_list, installed=None):
     inst = installed or {}
     mcp_to_plugin = dict(KNOWN_PLUGIN_MCP_PREFIXES)
     mcp_to_plugin.update(inst.get("mcp_to_plugin", {}))
+    mcp_alias_to_server = dict(inst.get("mcp_alias_to_server", {}))
     agent_to_plugin = dict(inst.get("agent_to_plugin", {}))
     skill_to_plugin = dict(inst.get("skill_to_plugin", {}))
 
@@ -1322,6 +1446,25 @@ def aggregate_customization_usage(conv_list, installed=None):
         records[cat][name]["total"] += 1
         conv_sets[cat][name].add(cid)
 
+    def _resolve_mcp_server_name(sname):
+        if sname in records["mcp_servers"]:
+            return sname
+        alias_target = mcp_alias_to_server.get(sname)
+        if alias_target and alias_target in records["mcp_servers"]:
+            return alias_target
+        if sname in mcp_to_plugin:
+            plug = mcp_to_plugin[sname]
+            prefix = f"{plug}_"
+            if sname.startswith(prefix):
+                rest = sname[len(prefix) :]
+                if rest in records["mcp_servers"]:
+                    return rest
+        if "_" in sname:
+            prefix, rest = sname.split("_", 1)
+            if prefix in records["plugins"] and rest in records["mcp_servers"]:
+                return rest
+        return sname
+
     def _resolve_mcp_parent_plugin(sname):
         if sname in mcp_to_plugin:
             return mcp_to_plugin[sname]
@@ -1336,18 +1479,23 @@ def aggregate_customization_usage(conv_list, installed=None):
     for c in conv_list:
         cid = c.get("id", "")
         for ev_cat, ev_name, ev_chan in c.get("customization_events", []):
-            _bump(ev_cat, ev_name, ev_chan, cid)
             if ev_cat == "mcp_servers":
-                parent_plug = _resolve_mcp_parent_plugin(ev_name)
+                resolved_mcp = _resolve_mcp_server_name(ev_name)
+                _bump(ev_cat, resolved_mcp, ev_chan, cid)
+                parent_plug = _resolve_mcp_parent_plugin(
+                    ev_name
+                ) or _resolve_mcp_parent_plugin(resolved_mcp)
                 if parent_plug:
                     _bump("plugins", parent_plug, "mcp", cid)
-            elif ev_cat == "agents" and ev_name in agent_to_plugin:
-                _bump("plugins", agent_to_plugin[ev_name], "agent", cid)
-            elif ev_cat == "skills":
-                if ev_name in skill_to_plugin:
-                    _bump("plugins", skill_to_plugin[ev_name], ev_chan, cid)
-                elif ":" in ev_name:
-                    _bump("plugins", ev_name.split(":", 1)[0], ev_chan, cid)
+            else:
+                _bump(ev_cat, ev_name, ev_chan, cid)
+                if ev_cat == "agents" and ev_name in agent_to_plugin:
+                    _bump("plugins", agent_to_plugin[ev_name], "agent", cid)
+                elif ev_cat == "skills":
+                    if ev_name in skill_to_plugin:
+                        _bump("plugins", skill_to_plugin[ev_name], ev_chan, cid)
+                    elif ":" in ev_name:
+                        _bump("plugins", ev_name.split(":", 1)[0], ev_chan, cid)
 
     out = {}
     for cat in categories:
@@ -1537,6 +1685,7 @@ def parse_conversations(
     include_subagents=False,
     cli_to_plugin=None,
     mcp_server_names=None,
+    skill_paths=None,
 ):
     effective_cli_to_plugin = {}
     for pname, clis in KNOWN_PLUGIN_CLIS.items():
@@ -1545,6 +1694,20 @@ def parse_conversations(
     if cli_to_plugin:
         for cli, pname in cli_to_plugin.items():
             effective_cli_to_plugin[cli.lower()] = pname
+
+    sorted_skill_paths = (
+        sorted(
+            (
+                (_normalize_skill_path(k), v)
+                for k, v in skill_paths.items()
+                if isinstance(k, str) and k and isinstance(v, str) and v
+            ),
+            key=lambda kv: len(kv[0]),
+            reverse=True,
+        )
+        if skill_paths
+        else ()
+    )
 
     effective_mcp_servers = set(KNOWN_PLUGIN_MCP_PREFIXES.keys())
     if mcp_server_names:
@@ -2181,27 +2344,37 @@ def parse_conversations(
                         or args.get("TargetFile")
                     )
                     t_file_posix = t_file.replace("\\", "/")
-                    m_pbskill = PLUGIN_BUNDLED_SKILL_READ_RE.search(t_file_posix)
-                    if m_pbskill:
+                    matched_disc_skill = (
+                        _match_discovered_skill_path(t_file_posix, sorted_skill_paths)
+                        if t_file_posix.lower().endswith("/skill.md")
+                        else None
+                    )
+                    if matched_disc_skill:
                         customization_events.append(
-                            (
-                                "skills",
-                                f"{m_pbskill.group(1)}:{m_pbskill.group(2)}",
-                                "skill_read",
-                            )
+                            ("skills", matched_disc_skill, "skill_read")
                         )
                     else:
-                        m_pskill = PLUGIN_SKILL_READ_RE.search(t_file_posix)
-                        if m_pskill:
+                        m_pbskill = PLUGIN_BUNDLED_SKILL_READ_RE.search(t_file_posix)
+                        if m_pbskill:
                             customization_events.append(
-                                ("plugins", m_pskill.group(1), "skill_read")
+                                (
+                                    "skills",
+                                    f"{m_pbskill.group(1)}:{m_pbskill.group(2)}",
+                                    "skill_read",
+                                )
                             )
                         else:
-                            m_sskill = STANDALONE_SKILL_READ_RE.search(t_file_posix)
-                            if m_sskill:
+                            m_pskill = PLUGIN_SKILL_READ_RE.search(t_file_posix)
+                            if m_pskill:
                                 customization_events.append(
-                                    ("skills", m_sskill.group(1), "skill_read")
+                                    ("plugins", m_pskill.group(1), "skill_read")
                                 )
+                            else:
+                                m_sskill = STANDALONE_SKILL_READ_RE.search(t_file_posix)
+                                if m_sskill:
+                                    customization_events.append(
+                                        ("skills", m_sskill.group(1), "skill_read")
+                                    )
 
                     if is_bounded:
                         file_views_bounded += 1
@@ -2420,7 +2593,7 @@ def parse_conversations(
                         try:
                             if int(wait_ms_val) <= 1000:
                                 bg_without_timeout_cmd_calls += 1
-                        except (TypeError, ValueError):
+                        except (TypeError, ValueError, OverflowError):
                             pass
 
                     # Channel 2 customization attribution: CLI-backed plugins and skill scripts
@@ -2434,7 +2607,7 @@ def parse_conversations(
                                 )
                             )
                     for target_cat, target_name in extract_command_script_targets(
-                        raw_cmd_str
+                        raw_cmd_str, skill_paths=skill_paths
                     ):
                         customization_events.append(
                             (target_cat, target_name, "cli_or_script")
@@ -3699,6 +3872,7 @@ def run_audit(
         include_subagents=include_subagents,
         cli_to_plugin=installed_customizations.get("cli_to_plugin"),
         mcp_server_names=list(installed_customizations.get("mcp_servers", {}).keys()),
+        skill_paths=installed_customizations.get("skill_paths"),
     )
 
     interactive_convs_all = [

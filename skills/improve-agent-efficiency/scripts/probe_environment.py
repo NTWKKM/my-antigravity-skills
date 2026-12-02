@@ -125,6 +125,8 @@ def probe_host_binaries():
 
 RULE_FILE_BYTE_CAP = 24000
 MAX_RULE_INCLUDE_VISITS = 256
+MAX_RULE_INCLUDE_INPUT_BYTES = 256 * 1024
+MAX_MANIFEST_VISITS = 64
 AGGREGATE_RULES_TOKEN_BUDGET = 20000
 
 RULE_INCLUDE_RE = re.compile(
@@ -218,13 +220,31 @@ def _truncate_utf8_to_bytes(text, max_bytes):
 
 
 def _expand_rule_includes_impl(
-    text, rule_file, search_roots, visited, depth, max_bytes, max_visits, state
+    text,
+    rule_file,
+    search_roots,
+    visited,
+    depth,
+    max_bytes,
+    max_visits,
+    max_input_bytes,
+    state,
 ):
-    if state["exceeded"] or state["visit_limit_exceeded"] or not text:
+    if (
+        state["exceeded"]
+        or state["visit_limit_exceeded"]
+        or state["input_limit_exceeded"]
+        or not text
+    ):
         return ""
 
     def _append_chunk(parts, chunk):
-        if not chunk or state["exceeded"] or state["visit_limit_exceeded"]:
+        if (
+            not chunk
+            or state["exceeded"]
+            or state["visit_limit_exceeded"]
+            or state["input_limit_exceeded"]
+        ):
             return
         chunk_bytes = len(chunk.encode("utf-8"))
         if max_bytes is not None and state["bytes"] + chunk_bytes > max_bytes:
@@ -253,7 +273,11 @@ def _expand_rule_includes_impl(
     for match in RULE_INCLUDE_RE.finditer(text):
         _append_chunk(parts, text[pos : match.start()])
         pos = match.end()
-        if state["exceeded"] or state["visit_limit_exceeded"]:
+        if (
+            state["exceeded"]
+            or state["visit_limit_exceeded"]
+            or state["input_limit_exceeded"]
+        ):
             break
 
         rel_raw = (match.group(1) or "").strip().strip("\"'")
@@ -279,14 +303,20 @@ def _expand_rule_includes_impl(
                         _append_chunk(parts, match.group(0))
                         matched_cand = True
                         break
-                    if max_bytes is not None:
-                        remaining = max(0, max_bytes - state["bytes"])
-                        with cand.open("r", encoding="utf-8", errors="ignore") as f:
-                            inc_text = f.read(remaining + 1)
-                        if len(inc_text.encode("utf-8")) > remaining:
-                            _append_chunk(parts, inc_text)
+                    hit_input_limit = False
+                    if max_input_bytes is not None:
+                        input_remaining = max(0, max_input_bytes - state["input_bytes"])
+                        if input_remaining <= 0:
+                            state["input_limit_exceeded"] = True
                             matched_cand = True
                             break
+                        with cand.open("rb") as f:
+                            raw_bytes = f.read(input_remaining + 1)
+                        if len(raw_bytes) > input_remaining:
+                            hit_input_limit = True
+                            raw_bytes = raw_bytes[:input_remaining]
+                        state["input_bytes"] += len(raw_bytes)
+                        inc_text = raw_bytes.decode("utf-8", errors="ignore")
                     else:
                         inc_text = cand.read_text(encoding="utf-8", errors="ignore")
                     next_visited = set(next_base_visited)
@@ -299,20 +329,32 @@ def _expand_rule_includes_impl(
                         depth + 1,
                         max_bytes,
                         max_visits,
+                        max_input_bytes,
                         state,
                     )
                     if expanded:
                         parts.append(expanded)
+                    if hit_input_limit and not state["exceeded"]:
+                        state["input_limit_exceeded"] = True
                     matched_cand = True
                     break
             except OSError:
                 continue
         if not matched_cand:
             _append_chunk(parts, match.group(0))
-        if state["exceeded"] or state["visit_limit_exceeded"]:
+        if (
+            state["exceeded"]
+            or state["visit_limit_exceeded"]
+            or state["input_limit_exceeded"]
+        ):
             break
 
-    if not state["exceeded"] and not state["visit_limit_exceeded"] and pos < len(text):
+    if (
+        not state["exceeded"]
+        and not state["visit_limit_exceeded"]
+        and not state["input_limit_exceeded"]
+        and pos < len(text)
+    ):
         _append_chunk(parts, text[pos:])
     return "".join(parts)
 
@@ -325,21 +367,36 @@ def _expand_rule_includes(
     _depth=0,
     max_bytes=None,
     max_visits=MAX_RULE_INCLUDE_VISITS,
+    max_input_bytes=MAX_RULE_INCLUDE_INPUT_BYTES,
     return_over_cap=False,
     return_status=False,
 ):
-    """Expand @[label](path) includes up to 5 levels deep with optional byte and visit caps."""
+    """Expand @[label](path) includes up to 5 levels deep with optional byte, visit, and input caps."""
     state = {
         "bytes": 0,
         "exceeded": False,
         "visits": 0,
         "visit_limit_exceeded": False,
+        "input_bytes": 0,
+        "input_limit_exceeded": False,
     }
     expanded = _expand_rule_includes_impl(
-        text, rule_file, search_roots, _visited, _depth, max_bytes, max_visits, state
+        text,
+        rule_file,
+        search_roots,
+        _visited,
+        _depth,
+        max_bytes,
+        max_visits,
+        max_input_bytes,
+        state,
     )
     if return_status:
-        return expanded, state["exceeded"], state["visit_limit_exceeded"]
+        return (
+            expanded,
+            state["exceeded"],
+            state["visit_limit_exceeded"] or state["input_limit_exceeded"],
+        )
     if return_over_cap:
         return expanded, state["exceeded"]
     return expanded
@@ -353,12 +410,12 @@ def _glob_match(text, pattern):
     t_len = len(text)
     p_len = len(pattern)
     while ti < t_len:
-        if pi < p_len and (pattern[pi] == "?" or pattern[pi] == text[ti]):
-            ti += 1
-            pi += 1
-        elif pi < p_len and pattern[pi] == "*":
+        if pi < p_len and pattern[pi] == "*":
             star_pi = pi
             star_ti = ti
+            pi += 1
+        elif pi < p_len and (pattern[pi] == "?" or pattern[pi] == text[ti]):
+            ti += 1
             pi += 1
         elif star_pi != -1:
             pi = star_pi + 1
@@ -406,24 +463,89 @@ def _has_customization_marker(target_dir, marker_relpaths):
     return any((target_dir / rel).is_file() for rel in marker_relpaths)
 
 
+def _normalize_manifest_entry_dir(ent_path, marker_relpaths):
+    """Normalize a manifest entry path to its customization directory, handling marker files."""
+    if ent_path is None or not ent_path.exists():
+        return None
+    if ent_path.is_dir():
+        return ent_path
+    if ent_path.is_file() and marker_relpaths:
+        ent_parts = ent_path.parts
+        ordered_markers = sorted(
+            (Path(rel).parts for rel in marker_relpaths if rel),
+            key=len,
+            reverse=True,
+        )
+        for rel_parts in ordered_markers:
+            if len(ent_parts) >= len(rel_parts) and tuple(
+                p.lower() for p in ent_parts[-len(rel_parts) :]
+            ) == tuple(p.lower() for p in rel_parts):
+                root = ent_path
+                for _ in rel_parts:
+                    root = root.parent
+                return root
+    return None
+
+
 def _collect_json_manifest_dirs(
     manifest_file,
     fallback_root=None,
     marker_relpaths=None,
     _visited=None,
     _depth=0,
+    discrepancies=None,
+    _state=None,
+    max_visits=MAX_MANIFEST_VISITS,
 ):
     """Resolve customization directories declared in plugins.json (entries/inherits/include_only/exclude)."""
-    if _depth > 8 or not manifest_file.exists() or not manifest_file.is_file():
+    if _state is None:
+        _state = {
+            "visits": 0,
+            "max_visits": max_visits,
+            "budget_exceeded": False,
+            "reported_budget_exceeded": False,
+            "cache": {},
+        }
+    if (
+        _depth > 8
+        or _state["budget_exceeded"]
+        or not manifest_file.exists()
+        or not manifest_file.is_file()
+    ):
         return []
-    visited = set(_visited or ())
+    if _state["visits"] >= _state["max_visits"]:
+        _state["budget_exceeded"] = True
+        if discrepancies is not None and not _state["reported_budget_exceeded"]:
+            _state["reported_budget_exceeded"] = True
+            discrepancies.append(
+                {
+                    "type": "manifest_inheritance_limit_exceeded",
+                    "file": str(manifest_file),
+                    "finding": f"{manifest_file.name} exceeded the {max_visits}-manifest traversal budget while resolving recursive inherits.",
+                    "remediation": f"Flatten or reduce recursive manifest inheritance fan-out in {manifest_file.name}.",
+                }
+            )
+        return []
+    _state["visits"] += 1
+
+    active_visited = set(_visited or ())
     try:
         resolved_mf = str(manifest_file.resolve())
     except OSError:
         resolved_mf = str(manifest_file)
-    if resolved_mf in visited:
+    if resolved_mf in active_visited:
+        _state["hit_cycle"] = True
         return []
-    visited.add(resolved_mf)
+
+    cache_key = (
+        resolved_mf,
+        str(fallback_root) if fallback_root is not None else "",
+        tuple(marker_relpaths or ()),
+    )
+    if cache_key in _state["cache"]:
+        return list(_state["cache"][cache_key])
+
+    active_visited.add(resolved_mf)
 
     try:
         data = json.loads(manifest_file.read_text(encoding="utf-8", errors="ignore"))
@@ -432,8 +554,30 @@ def _collect_json_manifest_dirs(
     if not isinstance(data, dict):
         return []
 
+    prev_hit_cycle = _state.get("hit_cycle", False)
+    _state["hit_cycle"] = False
     discovered = []
-    for inh in data.get("inherits") or []:
+
+    raw_inherits = data.get("inherits")
+    if raw_inherits is None:
+        inherits_list = []
+    elif isinstance(raw_inherits, list):
+        inherits_list = raw_inherits
+    else:
+        inherits_list = []
+        if discrepancies is not None:
+            discrepancies.append(
+                {
+                    "type": "invalid_manifest_field",
+                    "file": str(manifest_file),
+                    "finding": f"{manifest_file.name} field 'inherits' must be a JSON array, got {type(raw_inherits).__name__}.",
+                    "remediation": f"Update 'inherits' in {manifest_file.name} to a JSON array of inheritance objects.",
+                }
+            )
+
+    for inh in inherits_list:
+        if _state["budget_exceeded"]:
+            break
         if not isinstance(inh, dict):
             continue
         inh_path = _resolve_manifest_path(
@@ -447,8 +591,11 @@ def _collect_json_manifest_dirs(
             inh_path,
             fallback_root=fallback_root,
             marker_relpaths=marker_relpaths,
-            _visited=visited,
+            _visited=active_visited,
             _depth=_depth + 1,
+            discrepancies=discrepancies,
+            _state=_state,
+            max_visits=max_visits,
         ):
             cname = child_dir.name
             if inc_only and not _matches_any_pattern(cname, inc_only):
@@ -458,12 +605,30 @@ def _collect_json_manifest_dirs(
             discovered.append(child_dir)
 
     top_exclude = data.get("exclude")
-    for ent in data.get("entries") or []:
+    raw_entries = data.get("entries")
+    if raw_entries is None:
+        entries_list = []
+    elif isinstance(raw_entries, list):
+        entries_list = raw_entries
+    else:
+        entries_list = []
+        if discrepancies is not None:
+            discrepancies.append(
+                {
+                    "type": "invalid_manifest_field",
+                    "file": str(manifest_file),
+                    "finding": f"{manifest_file.name} field 'entries' must be a JSON array, got {type(raw_entries).__name__}.",
+                    "remediation": f"Update 'entries' in {manifest_file.name} to a JSON array of entry objects.",
+                }
+            )
+
+    for ent in entries_list:
         if not isinstance(ent, dict):
             continue
-        ent_dir = _resolve_manifest_path(
+        ent_raw = _resolve_manifest_path(
             ent.get("path"), manifest_file, fallback_root=fallback_root
         )
+        ent_dir = _normalize_manifest_entry_dir(ent_raw, marker_relpaths)
         if ent_dir is None or not ent_dir.exists() or not ent_dir.is_dir():
             continue
         inc_only = ent.get("include_only")
@@ -551,6 +716,14 @@ def _collect_json_manifest_dirs(
                     seen_ent.add(rc)
                     discovered.append(cand_dir)
 
+    subtree_hit_cycle = _state.get("hit_cycle", False)
+    if (
+        not _state["budget_exceeded"]
+        and not subtree_hit_cycle
+        and (not inherits_list or _depth < 8)
+    ):
+        _state["cache"][cache_key] = list(discovered)
+    _state["hit_cycle"] = prev_hit_cycle or subtree_hit_cycle
     return discovered
 
 
@@ -607,6 +780,7 @@ def _discover_plugins_and_discrepancies(config_root, workspace_roots, discrepanc
             config_root / "plugins.json",
             fallback_root=config_root,
             marker_relpaths=NATIVE_PLUGIN_MANIFEST_RELPATHS,
+            discrepancies=discrepancies,
         )
     )
     for ws_dir in workspace_roots:
@@ -616,6 +790,7 @@ def _discover_plugins_and_discrepancies(config_root, workspace_roots, discrepanc
                     ws_dir / dot / "plugins.json",
                     fallback_root=ws_dir,
                     marker_relpaths=NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                    discrepancies=discrepancies,
                 )
             )
 
@@ -1092,6 +1267,7 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
             "always_on_rule_bytes": 0,
             "conditional_rule_bytes": 0,
             "estimated_rule_tokens": 0,
+            "rule_totals_incomplete": False,
             "discrepancies": discrepancies,
         }
 
@@ -1100,6 +1276,7 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
     total_rule_bytes = 0
     always_on_rule_bytes = 0
     conditional_rule_bytes = 0
+    incomplete_rule_files = []
 
     for rf, is_standalone in rule_entries:
         try:
@@ -1150,11 +1327,12 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                     }
                 )
             if visit_limit_exceeded:
+                incomplete_rule_files.append(str(rf))
                 discrepancies.append(
                     {
                         "type": "rule_include_expansion_limit_exceeded",
                         "file": str(rf),
-                        "finding": f"{rf.name} exceeded the {MAX_RULE_INCLUDE_VISITS}-include expansion limit while resolving @[label](path) directives.",
+                        "finding": f"{rf.name} stopped expanding at the include traversal/input limit while resolving @[label](path) directives; reported byte and token totals are lower bounds.",
                         "remediation": f"Reduce nested or repeated @[label](path) include fan-out in {rf.name} so rule expansion completes predictably.",
                     }
                 )
@@ -1223,7 +1401,7 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                     }
                 )
 
-    return {
+    result = {
         "config_found": True,
         "config_path": str(primary_config_path),
         "hooks_configured": bool(active_hook_files),
@@ -1232,8 +1410,12 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
         "always_on_rule_bytes": always_on_rule_bytes,
         "conditional_rule_bytes": conditional_rule_bytes,
         "estimated_rule_tokens": est_rule_tokens,
+        "rule_totals_incomplete": bool(incomplete_rule_files),
         "discrepancies": discrepancies,
     }
+    if incomplete_rule_files:
+        result["incomplete_rule_files"] = incomplete_rule_files
+    return result
 
 
 def run_probe(output_dir=None, workspace_dir=None):
