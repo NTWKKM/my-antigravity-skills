@@ -738,8 +738,9 @@ def _collect_json_manifest_dirs(
                     rc = str(child_dir.resolve())
                 except OSError:
                     rc = str(child_dir)
-                if rc not in seen_ent:
-                    seen_ent.add(rc)
+                ent_key = (cname, rc)
+                if ent_key not in seen_ent:
+                    seen_ent.add(ent_key)
                     discovered.append(child_dir)
 
         if nested_inc:
@@ -775,8 +776,9 @@ def _collect_json_manifest_dirs(
                 ):
                     continue
                 rc = str(cand_resolved)
-                if rc not in seen_ent:
-                    seen_ent.add(rc)
+                ent_key = (cname, rc)
+                if ent_key not in seen_ent:
+                    seen_ent.add(ent_key)
                     discovered.append(cand_dir)
 
     subtree_hit_cycle = _state.get("hit_cycle", False)

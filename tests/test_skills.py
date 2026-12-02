@@ -4035,6 +4035,59 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                 convs[0]["customization_events"],
             )
 
+            # Canonical-vs-plain collision: alpha & beta declare 'search', gamma declares 'alpha_search'
+            cfg2 = tmp_path / "config_collision"
+            for pname, sname, disabled in (
+                ("alpha", "search", True),
+                ("beta", "search", False),
+                ("gamma", "alpha_search", False),
+            ):
+                pdir = cfg2 / "plugins" / pname
+                pdir.mkdir(parents=True)
+                (pdir / "plugin.json").write_text(
+                    json.dumps({"name": pname}), encoding="utf-8"
+                )
+                (pdir / "mcp_config.json").write_text(
+                    json.dumps(
+                        {
+                            "mcpServers": {
+                                sname: {"command": pname, "disabled": disabled}
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            inst2 = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg2
+            )
+            self.assertIn("alpha:search", inst2["mcp_servers"])
+            self.assertFalse(inst2["mcp_servers"]["alpha:search"]["enabled"])
+            self.assertIn("beta_search", inst2["mcp_servers"])
+            self.assertTrue(inst2["mcp_servers"]["beta_search"]["enabled"])
+            self.assertIn("gamma_alpha_search", inst2["mcp_servers"])
+            self.assertTrue(inst2["mcp_servers"]["gamma_alpha_search"]["enabled"])
+            self.assertNotIn("alpha_search", inst2["mcp_servers"])
+            self.assertNotIn("alpha_search", inst2["mcp_alias_to_server"])
+            self.assertNotIn("alpha_search", inst2["mcp_to_plugin"])
+            usage2 = audit_trajectories.aggregate_customization_usage(
+                [
+                    {
+                        "id": "c2",
+                        "customization_events": [
+                            ("mcp_servers", "gamma_alpha_search", "mcp"),
+                            ("mcp_servers", "beta_search", "mcp"),
+                        ],
+                    }
+                ],
+                installed=inst2,
+            )
+            self.assertEqual(usage2["mcp_servers"]["gamma_alpha_search"]["mcp"], 1)
+            self.assertEqual(usage2["mcp_servers"]["beta_search"]["mcp"], 1)
+            self.assertEqual(usage2["mcp_servers"]["alpha:search"]["mcp"], 0)
+            self.assertEqual(usage2["plugins"]["gamma"]["mcp"], 1)
+            self.assertEqual(usage2["plugins"]["beta"]["mcp"], 1)
+            self.assertEqual(usage2["plugins"]["alpha"]["mcp"], 0)
+
     def test_probe_manifest_filters_crlf_cache_key_alias_dedup_and_24kb_incomplete(
         self,
     ):
@@ -4199,6 +4252,33 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                     marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
                 )
                 self.assertEqual([d.name for d in filtered], ["alias_b"])
+
+                # Directory-scan entry containing two symlinks to the same plugin preserves both names for parent filter
+                scan_dir = tmp_path / "scan_aliases"
+                scan_dir.mkdir()
+                (scan_dir / "dir_alpha").symlink_to(real_p)
+                (scan_dir / "dir_beta").symlink_to(real_p)
+                scan_child = tmp_path / "scan_child.json"
+                scan_child.write_text(
+                    json.dumps({"entries": [{"path": str(scan_dir)}]}),
+                    encoding="utf-8",
+                )
+                scan_parent = tmp_path / "scan_parent.json"
+                scan_parent.write_text(
+                    json.dumps(
+                        {
+                            "inherits": [
+                                {"path": str(scan_child), "include_only": ["dir_beta"]}
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                scan_filtered = probe_environment._collect_json_manifest_dirs(
+                    scan_parent,
+                    marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                )
+                self.assertEqual([d.name for d in scan_filtered], ["dir_beta"])
             except OSError:
                 pass
 

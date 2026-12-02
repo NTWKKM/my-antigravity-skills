@@ -1363,8 +1363,10 @@ def discover_installed_customizations(
             pass
 
     mcp_name_counts = defaultdict(int)
-    for _pname, sname, _enabled in plugin_mcp_entries:
+    mcp_alias_counts = defaultdict(int)
+    for pname, sname, _enabled in plugin_mcp_entries:
         mcp_name_counts[sname] += 1
+        mcp_alias_counts[f"{pname}_{sname}"] += 1
     for sname in global_mcp_entries:
         mcp_name_counts[sname] += 1
 
@@ -1373,19 +1375,33 @@ def discover_installed_customizations(
 
     for pname, sname, enabled in plugin_mcp_entries:
         alias = f"{pname}_{sname}"
-        if mcp_name_counts[sname] == 1:
-            mcp_servers[sname] = {"enabled": enabled}
-            mcp_to_plugin[sname] = pname
-            mcp_to_plugin[alias] = pname
-            mcp_alias_to_server[alias] = sname
+        plain_unambiguous = (
+            mcp_name_counts[sname] == 1
+            and mcp_alias_counts[sname] == 0
+            and sname not in mcp_servers
+        )
+        alias_unambiguous = (
+            mcp_alias_counts[alias] == 1
+            and mcp_name_counts[alias] == 0
+            and alias not in mcp_servers
+        )
+        if plain_unambiguous:
+            canonical = sname
+        elif alias_unambiguous:
+            canonical = alias
         else:
-            canonical = alias if alias not in mcp_servers else f"{pname}:{sname}"
-            mcp_servers[canonical] = {"enabled": enabled}
-            mcp_to_plugin[canonical] = pname
-            mcp_to_plugin.setdefault(alias, pname)
-            mcp_alias_to_server.setdefault(alias, canonical)
-            if canonical != alias:
-                mcp_alias_to_server[canonical] = canonical
+            canonical = f"{pname}:{sname}"
+            if canonical in mcp_servers:
+                idx = 2
+                while f"{canonical}#{idx}" in mcp_servers:
+                    idx += 1
+                canonical = f"{canonical}#{idx}"
+
+        mcp_servers[canonical] = {"enabled": enabled}
+        mcp_to_plugin[canonical] = pname
+        if alias_unambiguous:
+            mcp_to_plugin[alias] = pname
+            mcp_alias_to_server[alias] = canonical
 
     skills_dir = cfg_dir / "skills"
     if skills_dir.exists() and skills_dir.is_dir():
