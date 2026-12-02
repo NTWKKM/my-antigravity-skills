@@ -11,6 +11,7 @@ import sys
 import json
 import re
 import shutil
+import stat
 import platform
 import subprocess
 from pathlib import Path
@@ -295,69 +296,79 @@ def _expand_rule_includes_impl(
             root / rel_raw for root in search_roots if root is not None
         ]
         matched_cand = False
+        unreadable_cand = False
         for cand in candidates:
             try:
-                if cand.exists() and cand.is_file():
-                    resolved = str(cand.resolve())
-                    if resolved in next_base_visited:
-                        _append_chunk(parts, match.group(0))
-                        matched_cand = True
-                        break
-                    hit_input_limit = False
-                    if max_input_bytes is not None:
-                        input_remaining = max(0, max_input_bytes - state["input_bytes"])
-                        if input_remaining <= 0:
-                            state["input_limit_exceeded"] = True
-                            matched_cand = True
-                            break
-                        with cand.open("rb") as f:
-                            raw_bytes = f.read(input_remaining + 1)
-                        if len(raw_bytes) > input_remaining:
-                            hit_input_limit = True
-                            raw_bytes = raw_bytes[:input_remaining]
-                        state["input_bytes"] += len(raw_bytes)
-                        inc_text = (
-                            raw_bytes.decode("utf-8", errors="ignore")
-                            .replace("\r\n", "\n")
-                            .replace("\r", "\n")
-                        )
-                        if hit_input_limit:
-                            last_match_end = 0
-                            for m_inc in RULE_INCLUDE_RE.finditer(inc_text):
-                                last_match_end = m_inc.end()
-                            unclosed_idx = inc_text.find("@[", last_match_end)
-                            if unclosed_idx != -1:
-                                inc_text = inc_text[:unclosed_idx]
-                            elif (
-                                inc_text.endswith("@")
-                                and len(inc_text) > last_match_end
-                            ):
-                                inc_text = inc_text[:-1]
-                    else:
-                        inc_text = cand.read_text(encoding="utf-8", errors="ignore")
-                    next_visited = set(next_base_visited)
-                    next_visited.add(resolved)
-                    expanded = _expand_rule_includes_impl(
-                        inc_text,
-                        cand,
-                        search_roots,
-                        next_visited,
-                        depth + 1,
-                        max_bytes,
-                        max_visits,
-                        max_input_bytes,
-                        state,
-                    )
-                    if expanded:
-                        parts.append(expanded)
-                    if hit_input_limit and not state["exceeded"]:
-                        state["input_limit_exceeded"] = True
+                st = cand.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                unreadable_cand = True
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            try:
+                resolved = str(cand.resolve())
+                if resolved in next_base_visited:
+                    _append_chunk(parts, match.group(0))
                     matched_cand = True
                     break
+                hit_input_limit = False
+                if max_input_bytes is not None:
+                    input_remaining = max(0, max_input_bytes - state["input_bytes"])
+                    if input_remaining <= 0:
+                        state["input_limit_exceeded"] = True
+                        matched_cand = True
+                        break
+                    with cand.open("rb") as f:
+                        raw_bytes = f.read(input_remaining + 1)
+                    if len(raw_bytes) > input_remaining:
+                        hit_input_limit = True
+                        raw_bytes = raw_bytes[:input_remaining]
+                    state["input_bytes"] += len(raw_bytes)
+                    inc_text = (
+                        raw_bytes.decode("utf-8", errors="ignore")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                    )
+                    if hit_input_limit:
+                        last_match_end = 0
+                        for m_inc in RULE_INCLUDE_RE.finditer(inc_text):
+                            last_match_end = m_inc.end()
+                        unclosed_idx = inc_text.find("@[", last_match_end)
+                        if unclosed_idx != -1:
+                            inc_text = inc_text[:unclosed_idx]
+                        elif inc_text.endswith("@") and len(inc_text) > last_match_end:
+                            inc_text = inc_text[:-1]
+                else:
+                    inc_text = cand.read_text(encoding="utf-8", errors="ignore")
+                next_visited = set(next_base_visited)
+                next_visited.add(resolved)
+                expanded = _expand_rule_includes_impl(
+                    inc_text,
+                    cand,
+                    search_roots,
+                    next_visited,
+                    depth + 1,
+                    max_bytes,
+                    max_visits,
+                    max_input_bytes,
+                    state,
+                )
+                if expanded:
+                    parts.append(expanded)
+                if hit_input_limit and not state["exceeded"]:
+                    state["input_limit_exceeded"] = True
+                matched_cand = True
+                break
             except OSError:
+                unreadable_cand = True
                 continue
         if not matched_cand:
-            _append_chunk(parts, match.group(0))
+            if unreadable_cand:
+                state["read_error"] = True
+            else:
+                _append_chunk(parts, match.group(0))
         if (
             state["exceeded"]
             or state["visit_limit_exceeded"]
@@ -395,6 +406,7 @@ def _expand_rule_includes(
         "visit_limit_exceeded": False,
         "input_bytes": 0,
         "input_limit_exceeded": False,
+        "read_error": False,
     }
     expanded = _expand_rule_includes_impl(
         text,
@@ -412,6 +424,7 @@ def _expand_rule_includes(
             expanded,
             state["exceeded"],
             state["visit_limit_exceeded"] or state["input_limit_exceeded"],
+            state["read_error"],
         )
     if return_over_cap:
         return expanded, state["exceeded"]
@@ -1141,7 +1154,8 @@ def _audit_mcp_config(mcp_path, binaries, discrepancies):
             if os.path.sep in expanded or (
                 os.path.altsep and os.path.altsep in expanded
             ):
-                installed = Path(expanded).exists()
+                cand_path = Path(expanded)
+                installed = cand_path.is_file() and os.access(cand_path, os.X_OK)
             elif expanded in binaries:
                 installed = bool(binaries[expanded].get("installed"))
             else:
@@ -1236,7 +1250,7 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
     ws_roots = [workspace_chain[-1]] if workspace_chain else []
 
     enabled_plugin_dirs = _discover_plugins_and_discrepancies(
-        config_root, ws_roots, discrepancies
+        config_root, workspace_chain, discrepancies
     )
 
     # Collect (path, is_standalone) rule entries with path deduplication
@@ -1365,7 +1379,12 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                     }
                 )
 
-            expanded_text, over_cap, visit_limit_exceeded = _expand_rule_includes(
+            (
+                expanded_text,
+                over_cap,
+                visit_limit_exceeded,
+                include_read_error,
+            ) = _expand_rule_includes(
                 raw_text,
                 rf,
                 search_roots,
@@ -1410,6 +1429,17 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                         "file": str(rf),
                         "finding": f"{rf.name} stopped expanding at the include traversal/input limit while resolving @[label](path) directives; reported byte and token totals are lower bounds.",
                         "remediation": f"Reduce nested or repeated @[label](path) include fan-out in {rf.name} so rule expansion completes predictably.",
+                    }
+                )
+            if include_read_error:
+                if str(rf) not in incomplete_rule_files:
+                    incomplete_rule_files.append(str(rf))
+                discrepancies.append(
+                    {
+                        "type": "rule_file_read_error",
+                        "file": str(rf),
+                        "finding": f"{rf.name} could not read one or more @[label](path) include targets; reported byte and token totals are lower bounds.",
+                        "remediation": "Check file permissions and paths for included rule files.",
                     }
                 )
             combined_content += "\n" + expanded_text

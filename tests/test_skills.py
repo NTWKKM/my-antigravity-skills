@@ -4292,7 +4292,7 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                 )
                 self.assertEqual([d.name for d in scan_filtered], ["dir_beta"])
 
-    def test_review_fixes_ambiguous_mcp_filters_read_error_and_cache_ancestors(self):
+    def test_manifest_filters_reject_malformed_and_non_string_elements(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             valid_plug = tmp_path / "valid_plug"
@@ -4345,7 +4345,9 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             )
             self.assertEqual(audit_dirs, [valid_plug])
 
-            # 3) Rule-file read error marks rule_totals_incomplete and adds incomplete_rule_files
+    def test_rule_file_read_error_marks_rule_totals_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
             tmp_home = tmp_path / "home_read_err"
             cfg_dir = tmp_home / ".gemini" / "config"
             cfg_dir.mkdir(parents=True)
@@ -4366,7 +4368,9 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                 "rule_file_read_error", [d["type"] for d in err_res["discrepancies"]]
             )
 
-            # 4) Manifest cache_key includes active_visited so cycle pruning is not bypassed
+    def test_manifest_cache_key_includes_active_ancestors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
             p_b = tmp_path / "plug_b"
             p_b.mkdir()
             (p_b / "plugin.json").write_text("{}", encoding="utf-8")
@@ -4445,7 +4449,9 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             self.assertEqual({d.name for d in c_via_a_again}, {"plug_b", "plug_c"})
             self.assertEqual(state["visits"], visits_before + 1)
 
-            # 5) Ambiguous MCP names are passed to parse_conversations for longest-prefix matching
+    def test_ambiguous_mcp_names_passed_for_longest_prefix_matching(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
             tmp_ag = tmp_path / "ag_ambig"
             cfg_ag = tmp_ag / "config"
             plugs_ag = cfg_ag / "plugins"
@@ -4506,6 +4512,166 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             self.assertEqual(cu["mcp_servers"]["shared_srv"]["mcp"], 1)
             self.assertEqual(cu["plugins"]["plug_one"]["total"], 0)
             self.assertEqual(cu["plugins"]["plug_two"]["total"], 0)
+
+    def test_stdio_mcp_command_path_requires_executable_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            a_dir = tmp_path / "some_dir"
+            a_dir.mkdir()
+            non_exec = tmp_path / "not_exec.sh"
+            non_exec.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+            non_exec.chmod(0o644)
+            exec_file = tmp_path / "run_exec.sh"
+            exec_file.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+            exec_file.chmod(0o755)
+
+            mcp_path = tmp_path / "mcp_config.json"
+            mcp_path.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "dir_srv": {"command": str(a_dir)},
+                            "non_exec_srv": {"command": str(non_exec)},
+                            "exec_srv": {"command": str(exec_file)},
+                            "bare_missing": {"command": "definitely_missing_bin_xyz"},
+                            "bare_present": {"command": "custom_bin"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            discs = []
+            probe_environment._audit_mcp_config(
+                mcp_path, {"custom_bin": {"installed": True}}, discs
+            )
+            flagged = {
+                d["server"] for d in discs if d["type"] == "missing_mcp_command_binary"
+            }
+            self.assertEqual(flagged, {"dir_srv", "non_exec_srv", "bare_missing"})
+
+    def test_rule_include_unreadable_fallback_empty_and_24kb_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+            ws_dir = tmp_path / "ws"
+            ws_dir.mkdir()
+
+            # 1) Readable empty include contributes 0 bytes and does not trigger 24KB cap
+            empty_inc = cfg_dir / "empty.md"
+            empty_inc.write_text("", encoding="utf-8")
+            pad = "a" * (probe_environment.RULE_FILE_BYTE_CAP - 5)
+            long_label = "x" * 100
+            gemini_md = cfg_dir / "GEMINI.md"
+            gemini_md.write_text(f"{pad}@[{long_label}](empty.md)", encoding="utf-8")
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res_empty = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=ws_dir
+                )
+            self.assertFalse(res_empty["rule_totals_incomplete"])
+            self.assertEqual(res_empty["total_rule_bytes"], len(pad))
+            self.assertEqual(res_empty["discrepancies"], [])
+
+            # 2) Unreadable primary falls back to readable candidate in search_roots
+            unreadable_primary = cfg_dir / "inc.md"
+            unreadable_primary.write_text("primary", encoding="utf-8")
+            fallback_inc = ws_dir / "inc.md"
+            fallback_inc.write_text("fallback_ok", encoding="utf-8")
+            gemini_md.write_text("head:@[inc](inc.md)", encoding="utf-8")
+            real_open = Path.open
+
+            def fake_open(self_p, *args, **kwargs):
+                if self_p.resolve() == unreadable_primary.resolve():
+                    raise PermissionError("unreadable primary")
+                return real_open(self_p, *args, **kwargs)
+
+            with (
+                mock.patch.object(Path, "home", return_value=tmp_home),
+                mock.patch.object(Path, "open", fake_open),
+            ):
+                res_fb = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=ws_dir
+                )
+            self.assertFalse(res_fb["rule_totals_incomplete"])
+            self.assertEqual(res_fb["total_rule_bytes"], len("head:fallback_ok"))
+            self.assertEqual(res_fb["discrepancies"], [])
+
+            # 3) Unreadable candidate with no readable fallback marks incomplete,
+            # counts only verified expanded output, and does not push over 24KB via raw include text
+            fallback_inc.unlink()
+            gemini_md.write_text(f"{pad}@[{long_label}](inc.md)", encoding="utf-8")
+            with (
+                mock.patch.object(Path, "home", return_value=tmp_home),
+                mock.patch.object(Path, "open", fake_open),
+            ):
+                res_err = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=ws_dir
+                )
+            self.assertTrue(res_err["rule_totals_incomplete"])
+            self.assertIn(str(gemini_md), res_err["incomplete_rule_files"])
+            self.assertEqual(res_err["total_rule_bytes"], len(pad))
+            disc_types = [d["type"] for d in res_err["discrepancies"]]
+            self.assertIn("rule_file_read_error", disc_types)
+            self.assertNotIn("rule_file_over_24kb_cap", disc_types)
+
+    def test_plugin_discovery_uses_full_workspace_chain_while_includes_use_ws_roots(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+
+            repo_root = tmp_path / "repo"
+            (repo_root / ".git").mkdir(parents=True)
+            sub_ws = repo_root / "packages" / "app"
+            sub_ws.mkdir(parents=True)
+
+            # Plugin manifest in workspace (sub_ws) and parent directory (packages)
+            for label, base_dir in (
+                ("ws_plug", sub_ws),
+                ("parent_plug", repo_root / "packages"),
+            ):
+                plug = base_dir / label
+                (plug / "hooks").mkdir(parents=True)
+                (plug / "plugin.json").write_text("{}", encoding="utf-8")
+                (plug / "hooks" / "hooks.json").write_text("{}", encoding="utf-8")
+                (base_dir / ".agents").mkdir(parents=True)
+                (base_dir / ".agents" / "plugins.json").write_text(
+                    json.dumps({"entries": [{"path": str(plug)}]}),
+                    encoding="utf-8",
+                )
+
+            # Include resolution uses ws_roots ([repo_root]) only, not sub_ws
+            (repo_root / "root_only.md").write_text("FROM_ROOT", encoding="utf-8")
+            (sub_ws / "sub_only.md").write_text("FROM_SUB", encoding="utf-8")
+            gemini_md = cfg_dir / "GEMINI.md"
+            gemini_md.write_text(
+                "@[r](root_only.md)|@[s](sub_only.md)", encoding="utf-8"
+            )
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=sub_ws
+                )
+            misplaced_files = {
+                d["file"]
+                for d in res["discrepancies"]
+                if d["type"] == "native_plugin_misplaced_hooks_json"
+            }
+            self.assertIn(
+                str(sub_ws / "ws_plug" / "hooks" / "hooks.json"), misplaced_files
+            )
+            self.assertIn(
+                str(repo_root / "packages" / "parent_plug" / "hooks" / "hooks.json"),
+                misplaced_files,
+            )
+            # root_only.md expanded ("FROM_ROOT"), sub_only.md left literal ("@[s](sub_only.md)")
+            self.assertEqual(
+                res["total_rule_bytes"], len("FROM_ROOT|@[s](sub_only.md)")
+            )
 
 
 if __name__ == "__main__":
