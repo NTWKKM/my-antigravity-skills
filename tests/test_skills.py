@@ -3,6 +3,8 @@
 
 import io
 import json
+import os
+import shlex
 import sys
 import tempfile
 import unittest
@@ -719,6 +721,187 @@ class TestProbeEnvironment(unittest.TestCase):
                 probe_environment.run_probe(str(nested_out))
             self.assertTrue((nested_out / "host_environment_probe.json").exists())
 
+    def test_probe_antigravity_2_0_rule_budgets_and_includes(self):
+        """Rule audit expands @[label](path) includes, excludes model_decision from defaultRulesBudget, includes enabled plugin/workspace rules, and flags standalone frontmatter."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_home = Path(tmp) / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            rules_dir = cfg_dir / "rules"
+            rules_dir.mkdir(parents=True)
+
+            # 1. @[label](path) include expansion pushes small rule over 24,000-byte cap
+            inc_target = rules_dir / "fragments" / "big_part.txt"
+            inc_target.parent.mkdir(parents=True)
+            inc_target.write_text("X" * 24500, encoding="utf-8")
+            (cfg_dir / "GEMINI.md").write_text(
+                "---\ntrigger: model_decision\n---\n# Header\n@[part](rules/fragments/big_part.txt)\n",
+                encoding="utf-8",
+            )
+
+            # 2. Conditional rule (model_decision) vs always_on rule budget separation:
+            # 80,000 bytes (~20,000 tokens) across four conditional rules (<24KB each)
+            # must NOT push the always-on budget over 20,000 tokens, whereas standalone
+            # GEMINI.md remains always-on despite its unsupported trigger: model_decision frontmatter.
+            for idx in range(4):
+                (rules_dir / f"cond_{idx}.md").write_text(
+                    "---\ntrigger: model_decision\ndescription: domain rule\n---\n"
+                    + ("c" * 20000),
+                    encoding="utf-8",
+                )
+            always_text = "---\ntrigger: always_on\n---\n" + ("a" * 4000)
+            (rules_dir / "always.md").write_text(always_text, encoding="utf-8")
+
+            # 3. Enabled plugin rule counted, disabled plugin rule skipped, builtin plugin rule exempt
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"plugins": {"off-plug": {"enabled": False}}}),
+                encoding="utf-8",
+            )
+            on_plug = cfg_dir / "plugins" / "on-plug" / "rules"
+            on_plug.mkdir(parents=True)
+            (on_plug.parent / "plugin.json").write_text(
+                '{"name": "on-plug"}', encoding="utf-8"
+            )
+            (on_plug / "AGENTS.md").write_text("p" * 1000, encoding="utf-8")
+
+            off_plug = cfg_dir / "plugins" / "off-plug" / "rules"
+            off_plug.mkdir(parents=True)
+            (off_plug.parent / "plugin.json").write_text(
+                '{"name": "off-plug"}', encoding="utf-8"
+            )
+            (off_plug / "AGENTS.md").write_text("z" * 23000, encoding="utf-8")
+
+            builtin_plug = (
+                tmp_home
+                / ".gemini"
+                / "antigravity"
+                / "builtin"
+                / "plugins"
+                / "core"
+                / "rules"
+            )
+            builtin_plug.mkdir(parents=True)
+            (builtin_plug / "AGENTS.md").write_text("b" * 90000, encoding="utf-8")
+
+            # 4. Workspace rules walking from subdirectory up to git root
+            ws_root = Path(tmp) / "ws"
+            (ws_root / ".git").mkdir(parents=True)
+            (ws_root / "AGENTS.md").write_text("w" * 800, encoding="utf-8")
+            (ws_root / ".agents" / "rules").mkdir(parents=True)
+            (ws_root / ".agents" / "rules" / "team.md").write_text(
+                "t" * 400, encoding="utf-8"
+            )
+            ws_sub = ws_root / "packages" / "web"
+            ws_sub.mkdir(parents=True)
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=str(ws_sub)
+                )
+
+            disc_types = [d["type"] for d in res["discrepancies"]]
+            self.assertIn("rule_file_over_24kb_cap", disc_types)
+            self.assertIn("standalone_rule_frontmatter_unsupported", disc_types)
+            # Conditional rules (~80KB) + builtin (~90KB) + disabled (~23KB) must NOT push always-on budget over 20,000 tokens!
+            self.assertNotIn("aggregate_rules_over_token_budget", disc_types)
+            self.assertGreater(res["conditional_rule_bytes"], 75000)
+            # Exact always-on byte total: GEMINI.md (capped over 24,000 -> 24,001) + always.md + on-plug/AGENTS.md (1000) + ws/AGENTS.md (800) + team.md (400)
+            expected_always_on = (
+                (probe_environment.RULE_FILE_BYTE_CAP + 1)
+                + len(always_text.encode("utf-8"))
+                + 1000
+                + 800
+                + 400
+            )
+            self.assertEqual(res["always_on_rule_bytes"], expected_always_on)
+            self.assertEqual(
+                res["estimated_rule_tokens"], round(expected_always_on / 4)
+            )
+
+    def test_probe_antigravity_2_0_hooks_mcp_and_agents_validation(self):
+        """Probe validates hooks.json event shapes/matchers/plugin placement, mcp_config.json SSE/stdio, and custom agent tool collisions."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_home = Path(tmp) / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "GEMINI.md").write_text("# Global rules\n", encoding="utf-8")
+
+            # Global hooks.json with structural & Antigravity 2.0 matcher issues
+            (cfg_dir / "hooks.json").write_text(
+                json.dumps(
+                    {
+                        "legacy-fmt": {
+                            "PostToolUse": [
+                                {
+                                    "matcher": "replace_file_content|write_to_file",
+                                    "hooks": [{"command": "echo fmt"}],
+                                }
+                            ],
+                            "PreToolUse": [{"command": "echo missing_matcher_wrapper"}],
+                            "PreInvocation": [
+                                {
+                                    "matcher": "*",
+                                    "hooks": [{"command": "echo wrong_grouped"}],
+                                }
+                            ],
+                            "SessionStart": [
+                                {
+                                    "command": 'printf \'{"injectSteps":[{"ephemeralMessage":"hi"}]}\''
+                                }
+                            ],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Native plugin placing hooks.json in hooks/hooks.json instead of root
+            nat_plug = cfg_dir / "plugins" / "native-plug"
+            (nat_plug / ".antigravity-plugin").mkdir(parents=True)
+            (nat_plug / ".antigravity-plugin" / "plugin.json").write_text(
+                '{"name": "native-plug"}', encoding="utf-8"
+            )
+            (nat_plug / "hooks").mkdir(parents=True)
+            (nat_plug / "hooks" / "hooks.json").write_text("{}", encoding="utf-8")
+
+            # mcp_config.json with deprecated /sse transport & missing stdio binary
+            (cfg_dir / "mcp_config.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "legacy-sse": {"url": "https://mcp.example.com/sse"},
+                            "missing-bin": {
+                                "command": "definitely-not-installed-mcp-xyz123"
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Custom agent with built-in read_file collision & legacy view_file reference
+            agents_dir = cfg_dir / "agents"
+            agents_dir.mkdir(parents=True)
+            (agents_dir / "broken-auditor.md").write_text(
+                "---\nname: broken-auditor\ntools:\n  - read_file\n  - view_file\n---\nAudit code.\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies({})
+
+            disc_types = {d["type"] for d in res["discrepancies"]}
+            for expected in (
+                "legacy_only_hook_matcher",
+                "invalid_hook_event_structure",
+                "deprecated_ephemeral_message_hook",
+                "native_plugin_misplaced_hooks_json",
+                "unsupported_mcp_sse_transport",
+                "missing_mcp_command_binary",
+                "agent_builtin_tool_conflict",
+                "agent_legacy_tool_name",
+            ):
+                self.assertIn(expected, disc_types, f"Missing discrepancy {expected}")
+
 
 class TestRepoSafetyAndPackaging(unittest.TestCase):
     def test_plugin_and_skills_json_exist_and_valid(self):
@@ -810,6 +993,40 @@ class TestRepoSafetyAndPackaging(unittest.TestCase):
             / "check_repo_safety.py"
         ).read_bytes()
         self.assertEqual(root_copy, skill_copy)
+
+    def test_antigravity_2_0_docs_and_cli_flags_alignment(self):
+        """Skill docs, remediation archetypes, and README CLI flags must match Antigravity 2.0 contracts."""
+        skill_md = (
+            REPO_ROOT / "skills" / "improve-agent-efficiency" / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        remed_md = (
+            REPO_ROOT
+            / "skills"
+            / "improve-agent-efficiency"
+            / "references"
+            / "remediation_patterns.md"
+        ).read_text(encoding="utf-8")
+        readme_md = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+
+        # PostToolUse matchers in docs must include Antigravity 2.0 edit_file & write_file
+        self.assertNotIn('"replace_file_content|write_to_file"', skill_md)
+        self.assertNotIn('"replace_file_content|write_to_file"', remed_md)
+        self.assertIn("edit_file|write_file", skill_md)
+        self.assertIn("edit_file|write_file", remed_md)
+        self.assertIn("read_file", skill_md)
+        self.assertNotIn("py -3.10", skill_md)
+
+        # Contiguous Archetype 1..8 numbering in remediation_patterns.md
+        for arch_num in range(1, 9):
+            self.assertIn(
+                f"### Archetype {arch_num}:",
+                remed_md,
+                f"Missing Archetype {arch_num} in remediation_patterns.md",
+            )
+
+        # README CLI table must document --conv, --baseline-since, and --include-subagents
+        for flag in ("`--conv`", "`--baseline-since`", "`--include-subagents`"):
+            self.assertIn(flag, readme_md, f"Missing {flag} in README.md")
 
 
 class TestAuditScopingAndAttribution(unittest.TestCase):
@@ -2664,6 +2881,1798 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             self.assertEqual(
                 d6["tool_breakdown"]["run_command_tokens"],
                 round(len("Command exited with code 0.\n" + ("C" * 400)) / 4),
+            )
+
+    def test_antigravity_2_0_read_denial_byteoffset_overwrite_and_telemetry(self):
+        """Antigravity 2.0 read_file denials, ByteOffset, PreToolUse overwrites, task polling loops, async commands, MCP resources, and orchestration telemetry."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            brain = tmp_path / "brain_agy2"
+            cfg = tmp_path / "cfg_agy2"
+            (cfg / "plugins" / "firebase").mkdir(parents=True)
+            (cfg / "plugins" / "firebase" / "plugin.json").write_text(
+                '{"name": "firebase"}', encoding="utf-8"
+            )
+
+            self._write_steps(
+                brain,
+                "agy2-conv-1",
+                [
+                    {
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "created_at": "2026-11-20T10:00:00Z",
+                        "content": "<USER_REQUEST>Run Antigravity 2.0 workflow</USER_REQUEST>",
+                    },
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "created_at": "2026-11-20T10:00:01Z",
+                        "content": "Reads, writes, async commands, MCP resources, and subagents",
+                        "tool_calls": [
+                            {
+                                "id": "r-denied",
+                                "name": "read_file",
+                                "args": {
+                                    "Path": "/cfg/plugins/firebase/skills/fb/SKILL.md"
+                                },
+                            },
+                            {
+                                "id": "r-byteoffset",
+                                "name": "read_file",
+                                "args": {"Path": "/ws/large.log", "ByteOffset": 46080},
+                            },
+                            {
+                                "id": "r-overwritten",
+                                "name": "read_file",
+                                "args": {"Path": "/ws/app.ts"},
+                            },
+                            {
+                                "id": "w-create",
+                                "name": "write_file",
+                                "args": {"Path": "/ws/new.ts", "Content": "export {};"},
+                            },
+                            {
+                                "id": "cmd-bg-notimeout",
+                                "name": "run_command",
+                                "args": {
+                                    "CommandLine": "pnpm build",
+                                    "WaitMsBeforeAsync": 500,
+                                },
+                            },
+                            {
+                                "id": "cmd-daemon",
+                                "name": "run_command",
+                                "args": {
+                                    "CommandLine": "pnpm dev",
+                                    "WaitMsBeforeAsync": 500,
+                                    "IsDaemon": True,
+                                },
+                            },
+                            {
+                                "id": "cmd-timeout",
+                                "name": "run_command",
+                                "args": {
+                                    "CommandLine": "pnpm test",
+                                    "WaitMsBeforeAsync": 5000,
+                                    "NotificationTimeoutSeconds": 60,
+                                },
+                            },
+                            {
+                                "id": "mcp-res-1",
+                                "name": "list_resources",
+                                "args": {"ServerName": "firebase_firebase-mcp-server"},
+                            },
+                            {
+                                "id": "mcp-res-2",
+                                "name": "read_resource",
+                                "args": {
+                                    "ServerName": "firebase_firebase-mcp-server",
+                                    "Uri": "firebase://projects",
+                                },
+                            },
+                            {
+                                "id": "sub-1",
+                                "name": "invoke_subagent",
+                                "args": {
+                                    "TypeName": "research",
+                                    "Role": "Auditor",
+                                    "Prompt": "Check repo",
+                                    "Model": "flash",
+                                    "Workspace": "share",
+                                },
+                            },
+                            {
+                                "id": "wf-1",
+                                "name": "run_workflow",
+                                "args": {"Description": "Fanout"},
+                            },
+                            {
+                                "id": "sw-1",
+                                "name": "swarm",
+                                "args": {"action": "status"},
+                            },
+                        ],
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "r-denied",
+                        "status": "ERROR",
+                        "content": "Blocked by PreToolUse: Bounded Read Guard: denied",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "r-byteoffset",
+                        "status": "DONE",
+                        "content": "chunk2" * 20,
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "r-overwritten",
+                        "status": "DONE",
+                        "content": "Note: A pre-tool hook rewrote the arguments of this tool call (changed: StartLine, EndLine).\n1: const x = 1;",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "w-create",
+                        "status": "DONE",
+                        "content": "Created file.",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "cmd-bg-notimeout",
+                        "status": "DONE",
+                        "content": "Command running in background task t1",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "cmd-daemon",
+                        "status": "DONE",
+                        "content": "Daemon started",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "cmd-timeout",
+                        "status": "DONE",
+                        "content": "Command exited with code 0.\nPASS",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "mcp-res-1",
+                        "status": "DONE",
+                        "content": "[]",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "mcp-res-2",
+                        "status": "DONE",
+                        "content": "{}",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "sub-1",
+                        "status": "DONE",
+                        "content": '{"conversationId":"sub-uuid"}',
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "wf-1",
+                        "status": "DONE",
+                        "content": "ok",
+                    },
+                    {
+                        "type": "GENERIC",
+                        "source": "MODEL",
+                        "tool_call_id": "sw-1",
+                        "status": "DONE",
+                        "content": "ok",
+                    },
+                    # Turn steps polling manage_task(Action="status") consecutively
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "created_at": "2026-11-20T10:00:05Z",
+                        "content": "Polling status 1",
+                        "tool_calls": [
+                            {
+                                "name": "manage_task",
+                                "args": {"Action": "status", "TaskId": "t1"},
+                            }
+                        ],
+                    },
+                    {"type": "GENERIC", "source": "MODEL", "content": "running"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "created_at": "2026-11-20T10:00:07Z",
+                        "content": "Polling status 2",
+                        "tool_calls": [
+                            {
+                                "name": "manage_task",
+                                "args": {"Action": "status", "TaskId": "t1"},
+                            }
+                        ],
+                    },
+                    {"type": "GENERIC", "source": "MODEL", "content": "done"},
+                ],
+            )
+
+            data = self._run_with_brain(tmp_path / "out", brain, config_dir=cfg)
+
+            # Denied read_file excluded from file_views & skill_read; ByteOffset & hook-overwritten read_file are bounded!
+            self.assertEqual(data["file_views"], 2)
+            self.assertEqual(data["unbounded_views"], 0)
+            self.assertEqual(
+                data["customization_usage"]["plugins"]["firebase"]["skill_read"], 0
+            )
+            # list_resources + read_resource on firebase_firebase-mcp-server credited to MCP & parent plugin!
+            self.assertEqual(
+                data["customization_usage"]["plugins"]["firebase"]["mcp"], 2
+            )
+            self.assertEqual(data["hook_overwrites"]["total"], 1)
+            self.assertEqual(data["file_write_modes"], data["write_to_file_modes"])
+            self.assertEqual(data["file_write_modes"]["create"], 1)
+
+            # Polling loop & async command hygiene
+            self.assertEqual(data["polling_loops"]["total_status_polls"], 2)
+            self.assertEqual(data["polling_loops"]["consecutive_loop_events"], 1)
+            self.assertEqual(data["polling_loops"]["conversations_with_loops"], 1)
+            self.assertEqual(data["async_command_hygiene"]["daemon_calls"], 1)
+            self.assertEqual(
+                data["async_command_hygiene"]["background_without_timeout_calls"], 1
+            )
+            self.assertEqual(
+                data["async_command_hygiene"]["with_notification_timeout_calls"], 1
+            )
+
+            # Orchestration telemetry
+            orch = data["orchestration_telemetry"]
+            self.assertEqual(orch["subagent_invocations"], 1)
+            self.assertEqual(orch["subagents_by_model"].get("flash"), 1)
+            self.assertEqual(orch["subagents_by_workspace"].get("share"), 1)
+            self.assertEqual(orch["workflow_runs"], 1)
+            self.assertEqual(orch["swarm_calls"], 1)
+
+    def test_antigravity_2_0_customization_discovery_manifests_and_builtin(self):
+        """Customization discovery supports skills.json/plugins.json (entries/inherits/include_only/exclude), .antigravity-plugin, config.json empty-dict fallback, plugin skills, and /builtin/skills/."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = tmp_path / "cfg"
+            cfg.mkdir(parents=True)
+
+            # 1. config.json empty dict {"default-off": {}} must fall back to plugin.json {"disabled": true}
+            (cfg / "config.json").write_text(
+                json.dumps({"plugins": {"default-off": {}}}), encoding="utf-8"
+            )
+            p_off = cfg / "plugins" / "default-off"
+            p_off.mkdir(parents=True)
+            (p_off / "plugin.json").write_text('{"disabled": true}', encoding="utf-8")
+
+            # 2. Native plugin with .antigravity-plugin/plugin.json and bundled skill
+            p_ag = cfg / "plugins" / "ag-native"
+            (p_ag / ".antigravity-plugin").mkdir(parents=True)
+            (p_ag / ".antigravity-plugin" / "plugin.json").write_text(
+                '{"name": "ag-native"}', encoding="utf-8"
+            )
+            (p_ag / "skills" / "bundled-helper").mkdir(parents=True)
+            (p_ag / "skills" / "bundled-helper" / "SKILL.md").write_text(
+                "---\nname: bundled-helper\ndescription: helper\n---\n",
+                encoding="utf-8",
+            )
+
+            # 3. skills.json with inherits + entries + include_only + exclude
+            shared_skills = tmp_path / "shared_skills"
+            for sname in ("keep-skill", "skip-skill", "exp-alpha"):
+                (shared_skills / sname).mkdir(parents=True)
+                (shared_skills / sname / "SKILL.md").write_text(
+                    f"---\nname: {sname}\ndescription: d\n---\n", encoding="utf-8"
+                )
+            inherited_manifest = tmp_path / "base_skills.json"
+            inherited_manifest.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": str(shared_skills),
+                                "include_only": ["keep-skill", "exp-alpha"],
+                                "exclude": ["exp-*"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (cfg / "skills.json").write_text(
+                json.dumps({"inherits": [{"path": str(inherited_manifest)}]}),
+                encoding="utf-8",
+            )
+
+            # 4. Builtin skill under antigravity_dir/builtin/skills/
+            ag_data_dir = tmp_path / "ag_data"
+            builtin_skill = ag_data_dir / "builtin" / "skills" / "agy-customizations"
+            builtin_skill.mkdir(parents=True)
+            (builtin_skill / "SKILL.md").write_text(
+                "---\nname: agy-customizations\ndescription: builtin\n---\n",
+                encoding="utf-8",
+            )
+
+            # 5. Workspace .agents/skills.json discovery
+            ws_root = tmp_path / "ws_proj"
+            (ws_root / ".git").mkdir(parents=True)
+            (ws_root / "tools" / "skills" / "ws-only-skill").mkdir(parents=True)
+            (ws_root / "tools" / "skills" / "ws-only-skill" / "SKILL.md").write_text(
+                "---\nname: ws-only-skill\ndescription: ws\n---\n", encoding="utf-8"
+            )
+            (ws_root / ".agents").mkdir(parents=True)
+            (ws_root / ".agents" / "skills.json").write_text(
+                json.dumps({"entries": [{"path": "tools/skills"}]}), encoding="utf-8"
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg,
+                antigravity_dir=ag_data_dir,
+                workspace_dirs=[ws_root],
+            )
+            self.assertFalse(inst["plugins"]["default-off"]["enabled"])
+            self.assertTrue(inst["plugins"]["ag-native"]["enabled"])
+            self.assertIn("ag-native:bundled-helper", inst["skills"])
+            self.assertEqual(
+                inst["skill_to_plugin"].get("ag-native:bundled-helper"), "ag-native"
+            )
+            self.assertNotIn("bundled-helper", inst["skill_to_plugin"])
+            self.assertIn("keep-skill", inst["skills"])
+            self.assertNotIn("skip-skill", inst["skills"])
+            self.assertNotIn("exp-alpha", inst["skills"])
+            self.assertIn("ws-only-skill", inst["skills"])
+            self.assertTrue(inst["skills"]["agy-customizations"]["enabled"])
+            self.assertTrue(inst["skills"]["agy-customizations"].get("builtin"))
+
+    def test_review_fixes_hardening_audit_and_probe(self):
+        """Regression tests for plugin-qualified skills, overwrite notice/ID attribution, denied orchestration/MCP, single/nested manifests, MCP URL sanitization/errors, disabled plugin hooks, and plugins.json."""
+        # 1. Hook overwrite notice must anchor at start (with optional Note:) and reject command execution headers
+        self.assertIsNotNone(
+            audit_trajectories.extract_hook_overwrite_notice(
+                "Note: A pre-tool hook rewrote the arguments of this tool call (StartLine).\n1: x"
+            )
+        )
+        self.assertIsNone(
+            audit_trajectories.extract_hook_overwrite_notice(
+                "1: # file content\nA pre-tool hook rewrote the arguments"
+            )
+        )
+        self.assertIsNone(
+            audit_trajectories.extract_hook_overwrite_notice(
+                "Command exited with code 0.\n\nCommand output:\nA pre-tool hook rewrote the arguments"
+            )
+        )
+
+        # 2. Bounded glob matching (no catastrophic backtracking on pathological patterns)
+        self.assertTrue(audit_trajectories._matches_any_pattern("exp-alpha", ["exp-*"]))
+        self.assertFalse(
+            audit_trajectories._matches_any_pattern("a" * 80 + "b", ["(a+)+$"])
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = tmp_path / "cfg"
+            cfg.mkdir(parents=True)
+
+            # 3. Single-customization entry & nested include_only in skills.json + plugins.json
+            single_skill = tmp_path / "solo-skill"
+            single_skill.mkdir()
+            (single_skill / "SKILL.md").write_text(
+                "---\nname: solo-skill\n---\n", encoding="utf-8"
+            )
+
+            nested_root = tmp_path / "nested_skills"
+            (nested_root / "team" / "deep-skill").mkdir(parents=True)
+            (nested_root / "team" / "deep-skill" / "SKILL.md").write_text(
+                "---\nname: deep-skill\n---\n", encoding="utf-8"
+            )
+            (cfg / "skills.json").write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {"path": str(single_skill)},
+                            {
+                                "path": str(nested_root),
+                                "include_only": ["team/deep-skill"],
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Plugin p has bundled skill 'foo' AND standalone skill 'foo' also exists
+            p_dir = cfg / "plugins" / "p"
+            (p_dir / "skills" / "foo").mkdir(parents=True)
+            (p_dir / "plugin.json").write_text('{"name": "p"}', encoding="utf-8")
+            (p_dir / "skills" / "foo" / "SKILL.md").write_text(
+                "---\nname: foo\n---\n", encoding="utf-8"
+            )
+            (cfg / "skills" / "foo").mkdir(parents=True)
+            (cfg / "skills" / "foo" / "SKILL.md").write_text(
+                "---\nname: foo\n---\n", encoding="utf-8"
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(config_dir=cfg)
+            self.assertIn("solo-skill", inst["skills"])
+            self.assertIn("deep-skill", inst["skills"])
+            self.assertIn("p:foo", inst["skills"])
+            self.assertIn("foo", inst["skills"])
+            self.assertEqual(inst["skill_to_plugin"].get("p:foo"), "p")
+            self.assertNotIn("foo", inst["skill_to_plugin"])
+
+            # 4. Trajectory: standalone 'foo' does NOT credit plugin 'p'; denied MCP/subagent/workflow/swarm excluded; out-of-order overwrite attributed by tool_call_id
+            brain = tmp_path / "brain"
+            self._write_steps(
+                brain,
+                "conv-hardening",
+                [
+                    {
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "created_at": "2026-11-12T10:00:00Z",
+                        "content": "<USER_REQUEST>test</USER_REQUEST>",
+                    },
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "created_at": "2026-11-12T10:00:01Z",
+                        "content": "Running",
+                        "tool_calls": [
+                            {
+                                "id": "tc-1",
+                                "name": "read_file",
+                                "args": {
+                                    "Path": str(cfg / "skills" / "foo" / "SKILL.md"),
+                                    "StartLine": 1,
+                                    "EndLine": 5,
+                                },
+                            },
+                            {
+                                "id": "tc-2",
+                                "name": "call_mcp_tool",
+                                "args": {"ServerName": "srv", "ToolName": "t"},
+                            },
+                            {
+                                "id": "tc-3",
+                                "name": "invoke_subagent",
+                                "args": {"TypeName": "code-auditor", "Prompt": "x"},
+                            },
+                            {
+                                "id": "tc-4",
+                                "name": "run_workflow",
+                                "args": {"Script": "pass"},
+                            },
+                            {
+                                "id": "tc-5",
+                                "name": "swarm",
+                                "args": {"action": "status"},
+                            },
+                            {
+                                "id": "tc-6",
+                                "name": "run_command",
+                                "args": {"CommandLine": "echo ok"},
+                            },
+                        ],
+                    },
+                    # Out-of-order results: tc-6 overwrite appears before tc-1
+                    {
+                        "type": "TOOL_RESULT",
+                        "tool_call_id": "tc-6",
+                        "content": "Note: A pre-tool hook rewrote the arguments (CommandLine).\nExit code: 0",
+                    },
+                    {
+                        "type": "TOOL_RESULT",
+                        "tool_call_id": "tc-1",
+                        "content": "1: ok",
+                    },
+                    {
+                        "type": "TOOL_RESULT",
+                        "tool_call_id": "tc-2",
+                        "status": "ERROR",
+                        "content": "Encountered error in step execution: tool call denied by pre-tool hook: MCP Guard: blocked",
+                    },
+                    {
+                        "type": "TOOL_RESULT",
+                        "tool_call_id": "tc-3",
+                        "status": "ERROR",
+                        "content": "Encountered error in step execution: tool call denied by pre-tool hook: Subagent Guard: blocked",
+                    },
+                    {
+                        "type": "TOOL_RESULT",
+                        "tool_call_id": "tc-4",
+                        "status": "ERROR",
+                        "content": "Encountered error in step execution: tool call denied by pre-tool hook: Workflow Guard: blocked",
+                    },
+                    {
+                        "type": "TOOL_RESULT",
+                        "tool_call_id": "tc-5",
+                        "status": "ERROR",
+                        "content": "Encountered error in step execution: tool call denied by pre-tool hook: Swarm Guard: blocked",
+                    },
+                ],
+            )
+            summary = self._run_with_brain(tmp_path, brain, config_dir=cfg)
+            self.assertEqual(
+                summary["customization_usage"]["skills"]["foo"]["skill_read"], 1
+            )
+            self.assertEqual(summary["customization_usage"]["plugins"]["p"]["total"], 0)
+            self.assertNotIn("srv", summary["customization_usage"]["mcp_servers"])
+            self.assertNotIn("code-auditor", summary["customization_usage"]["agents"])
+            self.assertEqual(
+                summary["orchestration_telemetry"]["subagent_invocations"], 0
+            )
+            self.assertEqual(summary["orchestration_telemetry"]["workflow_runs"], 0)
+            self.assertEqual(summary["orchestration_telemetry"]["swarm_calls"], 0)
+            self.assertEqual(
+                summary["hook_overwrites"]["by_tool"].get("run_command"), 1
+            )
+            self.assertNotIn("read_file", summary["hook_overwrites"]["by_tool"])
+
+            # 5. probe_environment: disabled plugin hooks/hooks.json ignored, plugins.json discovered, MCP URL sanitized & ValueError handled
+            tmp_home = tmp_path / "probe_home"
+            p_cfg = tmp_home / ".gemini" / "config"
+            p_cfg.mkdir(parents=True)
+            (p_cfg / "GEMINI.md").write_text("# ok\n", encoding="utf-8")
+            (p_cfg / "config.json").write_text(
+                json.dumps({"plugins": {"disabled-plug": {"enabled": False}}}),
+                encoding="utf-8",
+            )
+            dis_p = p_cfg / "plugins" / "disabled-plug"
+            (dis_p / "hooks").mkdir(parents=True)
+            (dis_p / "plugin.json").write_text(
+                '{"name": "disabled-plug"}', encoding="utf-8"
+            )
+            (dis_p / "hooks" / "hooks.json").write_text("{}", encoding="utf-8")
+
+            ext_plug = tmp_path / "ext-plug"
+            (ext_plug / "rules").mkdir(parents=True)
+            (ext_plug / "plugin.json").write_text(
+                '{"name": "ext-plug"}', encoding="utf-8"
+            )
+            (ext_plug / "rules" / "AGENTS.md").write_text("e" * 500, encoding="utf-8")
+            (p_cfg / "plugins.json").write_text(
+                json.dumps({"entries": [{"path": str(ext_plug)}]}), encoding="utf-8"
+            )
+            (p_cfg / "mcp_config.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "bad-url": {"url": "http://[::1/sse"},
+                            "secret-sse": {
+                                "url": "https://user:supersecret@example.com:8443/api/sse?token=abc123#frag"
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                probe_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            discs = probe_res["discrepancies"]
+            disc_types = [d["type"] for d in discs]
+            self.assertNotIn("native_plugin_misplaced_hooks_json", disc_types)
+            self.assertIn("invalid_mcp_server_url", disc_types)
+            self.assertIn("unsupported_mcp_sse_transport", disc_types)
+            sse_disc = next(
+                d for d in discs if d["type"] == "unsupported_mcp_sse_transport"
+            )
+            self.assertIn("https://example.com:8443/api/sse", sse_disc["finding"])
+            self.assertNotIn("supersecret", sse_disc["finding"])
+            self.assertNotIn("token=abc123", sse_disc["finding"])
+            self.assertNotIn("#frag", sse_disc["finding"])
+            # ext-plug rule from plugins.json was counted
+            self.assertGreaterEqual(probe_res["always_on_rule_bytes"], 500)
+
+    def test_probe_empty_include_fanout_bounded_by_visit_limit(self):
+        """Repeated empty @[label](path) include fan-out must terminate at MAX_RULE_INCLUDE_VISITS with a distinct discrepancy."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_home = Path(tmp) / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            inc_dir = cfg_dir / "inc"
+            inc_dir.mkdir(parents=True)
+
+            # 4-level DAG of 20 contiguous includes per level ending in an empty file (20^4 = 160,000 leaves, 0 output bytes)
+            (inc_dir / "leaf.md").write_text("", encoding="utf-8")
+            (inc_dir / "l3.md").write_text("@[x](inc/leaf.md)" * 20, encoding="utf-8")
+            (inc_dir / "l2.md").write_text("@[x](inc/l3.md)" * 20, encoding="utf-8")
+            (inc_dir / "l1.md").write_text("@[x](inc/l2.md)" * 20, encoding="utf-8")
+            (cfg_dir / "GEMINI.md").write_text("@[x](inc/l1.md)" * 20, encoding="utf-8")
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies({})
+
+            disc_types = [d["type"] for d in res["discrepancies"]]
+            self.assertIn("rule_include_expansion_limit_exceeded", disc_types)
+            self.assertNotIn("rule_file_over_24kb_cap", disc_types)
+            self.assertEqual(res["always_on_rule_bytes"], 0)
+            self.assertTrue(res["rule_totals_incomplete"])
+            self.assertIn(str(cfg_dir / "GEMINI.md"), res["incomplete_rule_files"])
+
+    def test_glob_match_literal_star_in_text(self):
+        """_glob_match must treat '*' in pattern as a wildcard even when text contains literal '*'."""
+        for mod in (audit_trajectories, probe_environment):
+            self.assertTrue(mod._glob_match("exp-alpha", "exp-*"))
+            self.assertTrue(mod._glob_match("a*xb", "a*b"))
+            self.assertTrue(mod._glob_match("a*b", "a*b"))
+            self.assertFalse(mod._glob_match("a*xc", "a*b"))
+
+    def test_custom_plugin_skill_paths_and_qualified_mcp_alias(self):
+        """Plugin skills outside /plugins/ attribute to plugin:skill via discovered paths, and qualified MCP aliases credit enabled server rows."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = tmp_path / "cfg"
+            custom_plug = tmp_path / "opt" / "custom" / "demo"
+            (custom_plug / ".antigravity-plugin").mkdir(parents=True)
+            (custom_plug / ".antigravity-plugin" / "plugin.json").write_text(
+                json.dumps({"name": "demo"}), encoding="utf-8"
+            )
+            (custom_plug / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"search": {"command": "npx"}}}),
+                encoding="utf-8",
+            )
+            helper_dir = custom_plug / "skills" / "helper"
+            (helper_dir / "scripts").mkdir(parents=True)
+            (helper_dir / "SKILL.md").write_text("# Helper\n", encoding="utf-8")
+            (helper_dir / "scripts" / "run.py").write_text(
+                "print('ok')\n", encoding="utf-8"
+            )
+
+            # Register via native plugin marker file path in plugins.json
+            cfg.mkdir(parents=True)
+            (cfg / "plugins.json").write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": str(
+                                    custom_plug / ".antigravity-plugin" / "plugin.json"
+                                )
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(config_dir=cfg)
+            self.assertIn("demo", inst["plugins"])
+            self.assertIn("demo:helper", inst["skills"])
+            self.assertIn("search", inst["mcp_servers"])
+            self.assertTrue(inst["mcp_servers"]["search"]["enabled"])
+
+            # Script invocation under custom plugin skill path attributes to demo:helper,
+            # while unrelated standalone helper stays 'helper'.
+            self.assertEqual(
+                audit_trajectories.extract_command_script_targets(
+                    f"python3 {shlex.quote(str(helper_dir / 'scripts' / 'run.py'))}",
+                    skill_paths=inst["skill_paths"],
+                ),
+                [("skills", "demo:helper")],
+            )
+            self.assertEqual(
+                audit_trajectories.extract_command_script_targets(
+                    "python3 /unrelated/skills/helper/scripts/run.py",
+                    skill_paths=inst["skill_paths"],
+                ),
+                [("skills", "helper")],
+            )
+
+            # End-to-end conversation parse + aggregation: read_file, script, qualified MCP alias, and float('inf') wait_ms
+            brain_dir = tmp_path / "brain"
+            conv_dir = brain_dir / "conv-1" / ".system_generated" / "logs"
+            conv_dir.mkdir(parents=True)
+            steps = [
+                {
+                    "type": "user_input",
+                    "timestamp": "2026-12-01T10:00:00Z",
+                    "content": "run demo",
+                },
+                {
+                    "type": "agent_response",
+                    "timestamp": "2026-12-01T10:00:01Z",
+                    "tool_calls": [
+                        {
+                            "name": "read_file",
+                            "args": {"Path": str(helper_dir / "SKILL.md")},
+                        },
+                        {
+                            "name": "read_file",
+                            "args": {"Path": "/unrelated/skills/helper/SKILL.md"},
+                        },
+                        {
+                            "name": "call_mcp_tool",
+                            "args": {"ServerName": "demo_search", "ToolName": "q"},
+                        },
+                        {
+                            "name": "call_mcp_tool",
+                            "args": {"ServerName": "unknown_srv", "ToolName": "q"},
+                        },
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": "echo ok",
+                                "WaitMsBeforeAsync": float("inf"),
+                            },
+                        },
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": "echo ok2",
+                                "WaitMsBeforeAsync": 500,
+                            },
+                        },
+                    ],
+                },
+            ]
+            (conv_dir / "transcript_full.jsonl").write_text(
+                "\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8"
+            )
+
+            convs, _ = audit_trajectories.parse_conversations(
+                brain_dirs=[brain_dir],
+                candidate_repos={},
+                cli_to_plugin=inst["cli_to_plugin"],
+                mcp_server_names=list(inst["mcp_servers"].keys()),
+                skill_paths=inst["skill_paths"],
+            )
+            self.assertEqual(len(convs), 1)
+            self.assertEqual(convs[0]["bg_without_timeout_cmd_calls"], 1)
+
+            usage = audit_trajectories.aggregate_customization_usage(convs, inst)
+            self.assertEqual(usage["skills"]["demo:helper"]["skill_read"], 1)
+            self.assertEqual(usage["skills"]["helper"]["skill_read"], 1)
+            self.assertEqual(usage["mcp_servers"]["search"]["mcp"], 1)
+            self.assertTrue(usage["mcp_servers"]["search"]["enabled"])
+            self.assertNotIn("demo_search", usage["mcp_servers"])
+            self.assertEqual(usage["mcp_servers"]["unknown_srv"]["mcp"], 1)
+            self.assertFalse(usage["mcp_servers"]["unknown_srv"]["enabled"])
+            self.assertEqual(usage["plugins"]["demo"]["mcp"], 1)
+            self.assertEqual(usage["plugins"]["demo"]["skill_read"], 1)
+
+    def test_manifest_inheritance_shared_budget_cache_and_malformed_fields(self):
+        """Manifest inheritance shares a traversal budget, caches sibling DAG manifests with independent filters, and reports malformed fields."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+
+            # Shared leaf manifest with two plugins; two sibling branches apply different include_only filters
+            plugs_root = tmp_path / "plugs"
+            for name in ("alpha", "beta"):
+                p = plugs_root / name
+                p.mkdir(parents=True)
+                (p / "plugin.json").write_text(
+                    json.dumps({"name": name}), encoding="utf-8"
+                )
+            shared_m = tmp_path / "shared.json"
+            shared_m.write_text(
+                json.dumps({"entries": [{"path": str(plugs_root)}]}),
+                encoding="utf-8",
+            )
+            root_m = tmp_path / "root.json"
+            root_m.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {"path": str(shared_m), "include_only": ["alpha"]},
+                            {"path": str(shared_m), "include_only": ["beta"]},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            for mod in (audit_trajectories, probe_environment):
+                dirs = mod._collect_json_manifest_dirs(
+                    root_m, marker_relpaths=mod.NATIVE_PLUGIN_MANIFEST_RELPATHS
+                )
+                self.assertEqual([d.name for d in dirs], ["alpha", "beta"])
+
+            # Budget exhaustion in probe_environment reports a distinct discrepancy
+            discs = []
+            probe_environment._collect_json_manifest_dirs(
+                root_m,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                discrepancies=discs,
+                max_visits=2,
+            )
+            self.assertIn(
+                "manifest_inheritance_limit_exceeded",
+                [d["type"] for d in discs],
+            )
+
+            # Malformed inherits / entries (including explicit JSON null) record discrepancies and do not crash run_probe
+            (cfg_dir / "plugins.json").write_text(
+                json.dumps({"inherits": 123, "entries": "not-a-list"}),
+                encoding="utf-8",
+            )
+            (cfg_dir / "GEMINI.md").write_text("# Ok\n", encoding="utf-8")
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                probe_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            invalid_discs = [
+                d
+                for d in probe_res["discrepancies"]
+                if d["type"] == "invalid_manifest_field"
+            ]
+            self.assertEqual(len(invalid_discs), 2)
+
+            (cfg_dir / "plugins.json").write_text(
+                json.dumps({"inherits": None, "entries": None}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                probe_null_res = (
+                    probe_environment.probe_global_configuration_discrepancies({})
+                )
+            null_discs = [
+                d
+                for d in probe_null_res["discrepancies"]
+                if d["type"] == "invalid_manifest_field"
+            ]
+            self.assertEqual(len(null_discs), 2)
+
+            # Depth-safe cache: shared manifest visited first near depth limit (descendant skipped)
+            # must NOT poison a later shallower visit to the same manifest.
+            deep_plug = tmp_path / "deep_plug"
+            deep_plug.mkdir()
+            (deep_plug / "plugin.json").write_text(
+                json.dumps({"name": "deep_plug"}), encoding="utf-8"
+            )
+            leaf_m = tmp_path / "depth_leaf.json"
+            leaf_m.write_text(
+                json.dumps({"entries": [{"path": str(deep_plug)}]}), encoding="utf-8"
+            )
+            mid_m = tmp_path / "depth_mid.json"
+            mid_m.write_text(
+                json.dumps({"inherits": [{"path": str(leaf_m)}]}), encoding="utf-8"
+            )
+            shared_top = tmp_path / "depth_shared.json"
+            shared_top.write_text(
+                json.dumps({"inherits": [{"path": str(mid_m)}]}), encoding="utf-8"
+            )
+            # Build a 7-hop chain leading to shared_top so shared_top is visited at depth 7
+            # (mid_m at depth 8, leaf_m at depth 9 -> skipped), followed by a direct visit at depth 1.
+            prev_m = shared_top
+            for idx in range(6, 0, -1):
+                hop = tmp_path / f"hop_{idx}.json"
+                hop.write_text(
+                    json.dumps({"inherits": [{"path": str(prev_m)}]}), encoding="utf-8"
+                )
+                prev_m = hop
+            depth_root = tmp_path / "depth_root.json"
+            depth_root.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {"path": str(prev_m)},
+                            {"path": str(shared_top)},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for mod in (audit_trajectories, probe_environment):
+                depth_dirs = mod._collect_json_manifest_dirs(
+                    depth_root, marker_relpaths=mod.NATIVE_PLUGIN_MANIFEST_RELPATHS
+                )
+                self.assertEqual([d.name for d in depth_dirs], ["deep_plug"])
+
+            # Reverse order (shallow-then-deep): shallow visit caches shared_top (with exclude),
+            # and a later deep visit at depth 7 must NOT bypass the depth limit via the shallow cache.
+            shallow_first_root = tmp_path / "shallow_first_root.json"
+            shallow_first_root.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {"path": str(shared_top), "exclude": ["deep_plug"]},
+                            {"path": str(prev_m)},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for mod in (audit_trajectories, probe_environment):
+                sf_dirs = mod._collect_json_manifest_dirs(
+                    shallow_first_root,
+                    marker_relpaths=mod.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                )
+                self.assertEqual(sf_dirs, [])
+
+            # Repeated inheritance amplification with non-empty leaf must stay deduplicated and bounded
+            amp_leaf = tmp_path / "amp_7.json"
+            amp_leaf.write_text(
+                json.dumps({"entries": [{"path": str(deep_plug)}]}), encoding="utf-8"
+            )
+            prev_amp = amp_leaf
+            for lvl in range(6, -1, -1):
+                m_lvl = tmp_path / f"amp_{lvl}.json"
+                m_lvl.write_text(
+                    json.dumps(
+                        {"inherits": [{"path": str(prev_amp)} for _ in range(10)]}
+                    ),
+                    encoding="utf-8",
+                )
+                prev_amp = m_lvl
+            amp_discs = []
+            amp_dirs = probe_environment._collect_json_manifest_dirs(
+                prev_amp,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                discrepancies=amp_discs,
+            )
+            self.assertEqual(amp_dirs, [deep_plug])
+            self.assertIn(
+                "manifest_inheritance_limit_exceeded",
+                [d["type"] for d in amp_discs],
+            )
+
+    def test_probe_raw_include_larger_than_cap_expands_under_cap(self):
+        """Raw include text > 24KB (and even > 256KiB input limit) must not be misreported as rule_file_over_24kb_cap."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_home = Path(tmp) / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            inc_dir = cfg_dir / "inc"
+            inc_dir.mkdir(parents=True)
+
+            (inc_dir / "tiny.md").write_text("hi", encoding="utf-8")
+            # Raw file is > 25,000 bytes due to a long @[label](inc/tiny.md) directive, but expands to 2 bytes
+            long_label = "x" * 25000
+            (inc_dir / "wrapper.md").write_text(
+                f"@[{long_label}](inc/tiny.md)", encoding="utf-8"
+            )
+            (cfg_dir / "GEMINI.md").write_text(
+                "@[wrap](inc/wrapper.md)", encoding="utf-8"
+            )
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies({})
+
+            disc_types = [d["type"] for d in res["discrepancies"]]
+            self.assertNotIn("rule_file_over_24kb_cap", disc_types)
+            self.assertEqual(res["always_on_rule_bytes"], 2)
+            self.assertFalse(res["rule_totals_incomplete"])
+
+            # Exceeding MAX_RULE_INCLUDE_INPUT_BYTES mid-directive must be reported as incomplete, not > 24KB cap
+            huge_label = "x" * (probe_environment.MAX_RULE_INCLUDE_INPUT_BYTES + 1024)
+            (inc_dir / "huge_wrapper.md").write_text(
+                f"@[{huge_label}](inc/tiny.md)", encoding="utf-8"
+            )
+            (cfg_dir / "GEMINI.md").write_text(
+                "@[wrap](inc/huge_wrapper.md)", encoding="utf-8"
+            )
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                huge_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            huge_disc_types = [d["type"] for d in huge_res["discrepancies"]]
+            self.assertNotIn("rule_file_over_24kb_cap", huge_disc_types)
+            self.assertIn("rule_include_expansion_limit_exceeded", huge_disc_types)
+            self.assertTrue(huge_res["rule_totals_incomplete"])
+
+            # Boundary split between '@' and '[' right at MAX_RULE_INCLUDE_INPUT_BYTES:
+            # 1st include consumes MAX_RULE_INCLUDE_INPUT_BYTES - 1 raw bytes (expanding to ""),
+            # rule emits exactly 24,000 bytes, then 2nd include starts with "@[" (only '@' fits).
+            (inc_dir / "empty.md").write_text("", encoding="utf-8")
+            prefix_label_len = (
+                probe_environment.MAX_RULE_INCLUDE_INPUT_BYTES
+                - 1
+                - len("@[](inc/empty.md)")
+            )
+            (inc_dir / "consume_input.md").write_text(
+                f"@[{'a' * prefix_label_len}](inc/empty.md)", encoding="utf-8"
+            )
+            (inc_dir / "tail_empty.md").write_text(
+                "@[t](inc/empty.md)", encoding="utf-8"
+            )
+            (cfg_dir / "GEMINI.md").write_text(
+                "@[c](inc/consume_input.md)"
+                + ("b" * probe_environment.RULE_FILE_BYTE_CAP)
+                + "@[t](inc/tail_empty.md)",
+                encoding="utf-8",
+            )
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                split_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            split_disc_types = [d["type"] for d in split_res["discrepancies"]]
+            self.assertNotIn("rule_file_over_24kb_cap", split_disc_types)
+            self.assertIn("rule_include_expansion_limit_exceeded", split_disc_types)
+            self.assertEqual(
+                split_res["always_on_rule_bytes"], probe_environment.RULE_FILE_BYTE_CAP
+            )
+            self.assertTrue(split_res["rule_totals_incomplete"])
+
+    def test_colliding_mcp_servers_manifest_skill_paths_and_nongit_workspaces(self):
+        """Colliding MCP names stay distinct, manifest skills populate skill_paths, and non-git workspaces are searched."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = tmp_path / "config"
+            (cfg / "plugins" / "alpha").mkdir(parents=True)
+            (cfg / "plugins" / "alpha" / "plugin.json").write_text(
+                json.dumps({"name": "alpha"}), encoding="utf-8"
+            )
+            (cfg / "plugins" / "alpha" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"search": {"command": "a"}}}),
+                encoding="utf-8",
+            )
+            (cfg / "plugins" / "beta").mkdir(parents=True)
+            (cfg / "plugins" / "beta" / "plugin.json").write_text(
+                json.dumps({"name": "beta"}), encoding="utf-8"
+            )
+            (cfg / "plugins" / "beta" / "mcp_config.json").write_text(
+                json.dumps(
+                    {"mcpServers": {"search": {"command": "b", "disabled": True}}}
+                ),
+                encoding="utf-8",
+            )
+            (cfg / "plugins" / "gamma").mkdir(parents=True)
+            (cfg / "plugins" / "gamma" / "plugin.json").write_text(
+                json.dumps({"name": "gamma"}), encoding="utf-8"
+            )
+            (cfg / "plugins" / "gamma" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"unique_srv": {"command": "g"}}}),
+                encoding="utf-8",
+            )
+
+            # Standalone manifest skill outside /skills/ plus plugin skill overlap check
+            ext_skill = tmp_path / "ext_custom" / "my_tool"
+            ext_skill.mkdir(parents=True)
+            (ext_skill / "SKILL.md").write_text("# my_tool", encoding="utf-8")
+            p_skill = cfg / "plugins" / "alpha" / "skills" / "shared_skill"
+            p_skill.mkdir(parents=True)
+            (p_skill / "SKILL.md").write_text("# shared", encoding="utf-8")
+            (cfg / "skills.json").write_text(
+                json.dumps(
+                    {"entries": [{"path": str(ext_skill)}, {"path": str(p_skill)}]}
+                ),
+                encoding="utf-8",
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(config_dir=cfg)
+            self.assertIn("alpha_search", inst["mcp_servers"])
+            self.assertIn("beta_search", inst["mcp_servers"])
+            self.assertTrue(inst["mcp_servers"]["alpha_search"]["enabled"])
+            self.assertFalse(inst["mcp_servers"]["beta_search"]["enabled"])
+            self.assertIn("unique_srv", inst["mcp_servers"])
+            self.assertEqual(
+                inst["mcp_alias_to_server"]["gamma_unique_srv"], "unique_srv"
+            )
+            self.assertEqual(
+                inst["mcp_alias_to_server"]["alpha_search"], "alpha_search"
+            )
+            self.assertEqual(inst["mcp_alias_to_server"]["beta_search"], "beta_search")
+
+            # Standalone manifest skill directory registered; plugin-qualified skill preserved
+            self.assertEqual(
+                audit_trajectories.extract_command_script_targets(
+                    f"python3 {shlex.quote(str(ext_skill / 'run.py'))}",
+                    skill_paths=inst["skill_paths"],
+                ),
+                [("skills", "my_tool")],
+            )
+            self.assertEqual(
+                audit_trajectories.extract_command_script_targets(
+                    f"python3 {shlex.quote(str(p_skill / 'run.py'))}",
+                    skill_paths=inst["skill_paths"],
+                ),
+                [("skills", "alpha:shared_skill")],
+            )
+
+            # Aggregation attributes colliding qualified aliases to distinct records and parent plugins
+            usage = audit_trajectories.aggregate_customization_usage(
+                [
+                    {
+                        "id": "c1",
+                        "customization_events": [
+                            ("mcp_servers", "alpha_search", "mcp"),
+                            ("mcp_servers", "beta_search", "mcp"),
+                            ("mcp_servers", "gamma_unique_srv", "mcp"),
+                        ],
+                    }
+                ],
+                installed=inst,
+            )
+            self.assertEqual(usage["mcp_servers"]["alpha_search"]["mcp"], 1)
+            self.assertEqual(usage["mcp_servers"]["beta_search"]["mcp"], 1)
+            self.assertEqual(usage["mcp_servers"]["unique_srv"]["mcp"], 1)
+            self.assertEqual(usage["plugins"]["alpha"]["mcp"], 1)
+            self.assertEqual(usage["plugins"]["beta"]["mcp"], 1)
+            self.assertEqual(usage["plugins"]["gamma"]["mcp"], 1)
+
+            # Direct MCP tool call matching discovered alias name (gamma_unique_srv)
+            brain_dir = tmp_path / "brain"
+            conv_dir = brain_dir / "conv-mcp" / ".system_generated" / "logs"
+            conv_dir.mkdir(parents=True)
+            steps = [
+                {
+                    "type": "user_input",
+                    "timestamp": "2026-12-01T10:00:00Z",
+                    "content": "query",
+                },
+                {
+                    "type": "agent_response",
+                    "timestamp": "2026-12-01T10:00:01Z",
+                    "tool_calls": [
+                        {"name": "mcp_gamma_unique_srv_query", "args": {}},
+                    ],
+                },
+            ]
+            (conv_dir / "transcript_full.jsonl").write_text(
+                "\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8"
+            )
+            all_mcp_names = list(
+                dict.fromkeys(
+                    list(inst["mcp_servers"].keys())
+                    + list(inst["mcp_alias_to_server"].keys())
+                )
+            )
+            convs, _ = audit_trajectories.parse_conversations(
+                brain_dirs=[brain_dir],
+                candidate_repos={},
+                mcp_server_names=all_mcp_names,
+            )
+            self.assertIn(
+                ("mcp_servers", "gamma_unique_srv", "mcp"),
+                convs[0]["customization_events"],
+            )
+
+            # Canonical-vs-plain collision: alpha & beta declare 'search', gamma declares 'alpha_search'
+            cfg2 = tmp_path / "config_collision"
+            for pname, sname, disabled in (
+                ("alpha", "search", True),
+                ("beta", "search", False),
+                ("gamma", "alpha_search", False),
+            ):
+                pdir = cfg2 / "plugins" / pname
+                pdir.mkdir(parents=True)
+                (pdir / "plugin.json").write_text(
+                    json.dumps({"name": pname}), encoding="utf-8"
+                )
+                (pdir / "mcp_config.json").write_text(
+                    json.dumps(
+                        {
+                            "mcpServers": {
+                                sname: {"command": pname, "disabled": disabled}
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            inst2 = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg2
+            )
+            self.assertIn("alpha:search", inst2["mcp_servers"])
+            self.assertFalse(inst2["mcp_servers"]["alpha:search"]["enabled"])
+            self.assertIn("beta_search", inst2["mcp_servers"])
+            self.assertTrue(inst2["mcp_servers"]["beta_search"]["enabled"])
+            self.assertIn("gamma_alpha_search", inst2["mcp_servers"])
+            self.assertTrue(inst2["mcp_servers"]["gamma_alpha_search"]["enabled"])
+            self.assertNotIn("alpha_search", inst2["mcp_servers"])
+            self.assertNotIn("alpha_search", inst2["mcp_alias_to_server"])
+            self.assertNotIn("alpha_search", inst2["mcp_to_plugin"])
+            self.assertIn("alpha_search", inst2["ambiguous_mcp_names"])
+            usage2 = audit_trajectories.aggregate_customization_usage(
+                [
+                    {
+                        "id": "c2",
+                        "customization_events": [
+                            ("mcp_servers", "gamma_alpha_search", "mcp"),
+                            ("mcp_servers", "beta_search", "mcp"),
+                            ("mcp_servers", "alpha_search", "mcp"),
+                        ],
+                    }
+                ],
+                installed=inst2,
+            )
+            self.assertEqual(usage2["mcp_servers"]["gamma_alpha_search"]["mcp"], 1)
+            self.assertEqual(usage2["mcp_servers"]["beta_search"]["mcp"], 1)
+            self.assertEqual(usage2["mcp_servers"]["alpha:search"]["mcp"], 0)
+            self.assertEqual(usage2["mcp_servers"]["alpha_search"]["mcp"], 1)
+            self.assertEqual(usage2["plugins"]["gamma"]["mcp"], 1)
+            self.assertEqual(usage2["plugins"]["beta"]["mcp"], 1)
+            self.assertEqual(usage2["plugins"]["alpha"]["mcp"], 0)
+
+    def test_probe_manifest_filters_crlf_cache_key_alias_dedup_and_24kb_incomplete(
+        self,
+    ):
+        """Malformed filters skip safely, CRLF normalizes, symlinked manifests cache per parent, aliases survive dedup, and >24KB marks incomplete."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+
+            # 1) Malformed filter on normalized entry skips entry and continues auditing valid entry
+            valid_plug = tmp_path / "valid_plug"
+            valid_plug.mkdir()
+            (valid_plug / "plugin.json").write_text(
+                json.dumps({"name": "valid_plug"}), encoding="utf-8"
+            )
+            bad_plug = tmp_path / "bad_plug"
+            bad_plug.mkdir()
+            (bad_plug / "plugin.json").write_text(
+                json.dumps({"name": "bad_plug"}), encoding="utf-8"
+            )
+            m_filters = tmp_path / "filters.json"
+            m_filters.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": str(bad_plug / "plugin.json"),
+                                "include_only": "not-an-array",
+                            },
+                            {"path": str(valid_plug), "include_only": ["valid_*"]},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            discs = []
+            dirs = probe_environment._collect_json_manifest_dirs(
+                m_filters,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                discrepancies=discs,
+            )
+            self.assertEqual(dirs, [valid_plug])
+            self.assertIn("invalid_manifest_field", [d["type"] for d in discs])
+
+            # 2) CRLF in included file matches LF root accounting
+            inc_dir = cfg_dir / "inc"
+            inc_dir.mkdir()
+            (inc_dir / "crlf.md").write_bytes(b"line1\r\nline2\r\n")
+            (cfg_dir / "GEMINI.md").write_text("@[c](inc/crlf.md)", encoding="utf-8")
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                crlf_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            self.assertEqual(crlf_res["always_on_rule_bytes"], len(b"line1\nline2\n"))
+            self.assertFalse(crlf_res["rule_totals_incomplete"])
+
+            # 3) Exact 24,000 bytes is complete; 24,001 bytes marks rule_totals_incomplete
+            (cfg_dir / "GEMINI.md").write_text(
+                "a" * probe_environment.RULE_FILE_BYTE_CAP, encoding="utf-8"
+            )
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                exact_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            self.assertFalse(exact_res["rule_totals_incomplete"])
+            self.assertNotIn(
+                "rule_file_over_24kb_cap",
+                [d["type"] for d in exact_res["discrepancies"]],
+            )
+
+            (cfg_dir / "GEMINI.md").write_text(
+                "a" * (probe_environment.RULE_FILE_BYTE_CAP + 1), encoding="utf-8"
+            )
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                over_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            self.assertTrue(over_res["rule_totals_incomplete"])
+            self.assertIn(str(cfg_dir / "GEMINI.md"), over_res["incomplete_rule_files"])
+            self.assertIn(
+                "rule_file_over_24kb_cap",
+                [d["type"] for d in over_res["discrepancies"]],
+            )
+
+            # 4) Symlinked manifest cache key includes lexical parent + alias dedup preserves distinct names
+            shared_m = tmp_path / "shared_rel.json"
+            shared_m.write_text(
+                json.dumps({"entries": [{"path": "local_plug"}]}), encoding="utf-8"
+            )
+            dir_a = tmp_path / "dir_a"
+            dir_b = tmp_path / "dir_b"
+            (dir_a / "local_plug").mkdir(parents=True)
+            (dir_a / "local_plug" / "plugin.json").write_text("{}", encoding="utf-8")
+            (dir_b / "local_plug").mkdir(parents=True)
+            (dir_b / "local_plug" / "plugin.json").write_text("{}", encoding="utf-8")
+            with self.subTest("symlinks"):
+                try:
+                    (dir_a / "plugins.json").symlink_to(shared_m)
+                    (dir_b / "plugins.json").symlink_to(shared_m)
+                except OSError as exc:
+                    self.skipTest(f"symlinks unavailable: {exc}")
+                parent_m = tmp_path / "parent_symlinks.json"
+                parent_m.write_text(
+                    json.dumps(
+                        {
+                            "inherits": [
+                                {"path": str(dir_a / "plugins.json")},
+                                {"path": str(dir_b / "plugins.json")},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                sym_dirs = probe_environment._collect_json_manifest_dirs(
+                    parent_m,
+                    marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                )
+                self.assertEqual(
+                    {d.resolve() for d in sym_dirs},
+                    {
+                        (dir_a / "local_plug").resolve(),
+                        (dir_b / "local_plug").resolve(),
+                    },
+                )
+
+                # Distinct symlink names pointing to same target survive intermediate dedup for parent filter
+                real_p = tmp_path / "real_target_plug"
+                real_p.mkdir()
+                (real_p / "plugin.json").write_text("{}", encoding="utf-8")
+                alias_a = tmp_path / "alias_a"
+                alias_b = tmp_path / "alias_b"
+                try:
+                    alias_a.symlink_to(real_p)
+                    alias_b.symlink_to(real_p)
+                except OSError as exc:
+                    self.skipTest(f"symlinks unavailable: {exc}")
+                leaf_m = tmp_path / "leaf_aliases.json"
+                leaf_m.write_text(
+                    json.dumps(
+                        {
+                            "entries": [
+                                {"path": str(alias_a)},
+                                {"path": str(alias_b)},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                mid_m = tmp_path / "mid_aliases.json"
+                mid_m.write_text(
+                    json.dumps({"inherits": [{"path": str(leaf_m)}]}),
+                    encoding="utf-8",
+                )
+                top_m = tmp_path / "top_aliases.json"
+                top_m.write_text(
+                    json.dumps(
+                        {
+                            "inherits": [
+                                {"path": str(mid_m), "include_only": ["alias_b"]}
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                filtered = probe_environment._collect_json_manifest_dirs(
+                    top_m,
+                    marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                )
+                self.assertEqual([d.name for d in filtered], ["alias_b"])
+
+                # Directory-scan entry containing two symlinks to the same plugin preserves both names for parent filter
+                scan_dir = tmp_path / "scan_aliases"
+                scan_dir.mkdir()
+                try:
+                    (scan_dir / "dir_alpha").symlink_to(real_p)
+                    (scan_dir / "dir_beta").symlink_to(real_p)
+                except OSError as exc:
+                    self.skipTest(f"symlinks unavailable: {exc}")
+                scan_child = tmp_path / "scan_child.json"
+                scan_child.write_text(
+                    json.dumps({"entries": [{"path": str(scan_dir)}]}),
+                    encoding="utf-8",
+                )
+                scan_parent = tmp_path / "scan_parent.json"
+                scan_parent.write_text(
+                    json.dumps(
+                        {
+                            "inherits": [
+                                {"path": str(scan_child), "include_only": ["dir_beta"]}
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                scan_filtered = probe_environment._collect_json_manifest_dirs(
+                    scan_parent,
+                    marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                )
+                self.assertEqual([d.name for d in scan_filtered], ["dir_beta"])
+
+    def test_manifest_filters_reject_malformed_and_non_string_elements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            valid_plug = tmp_path / "valid_plug"
+            valid_plug.mkdir()
+            (valid_plug / "plugin.json").write_text("{}", encoding="utf-8")
+            bad_plug = tmp_path / "bad_plug"
+            bad_plug.mkdir()
+            (bad_plug / "plugin.json").write_text("{}", encoding="utf-8")
+
+            # 1) probe_environment rejects non-string elements in filter arrays
+            mf_probe = tmp_path / "probe_non_str_filter.json"
+            mf_probe.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {"path": str(bad_plug), "include_only": ["bad_*", 123]},
+                            {"path": str(valid_plug), "include_only": ["valid_*"]},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            discs = []
+            probe_dirs = probe_environment._collect_json_manifest_dirs(
+                mf_probe,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                discrepancies=discs,
+            )
+            self.assertEqual(probe_dirs, [valid_plug])
+            self.assertIn("invalid_manifest_field", [d["type"] for d in discs])
+
+            # 2) audit_trajectories skips malformed include_only/exclude without TypeError
+            mf_audit = tmp_path / "audit_malformed_filter.json"
+            mf_audit.write_text(
+                json.dumps(
+                    {
+                        "exclude": 42,
+                        "entries": [
+                            {"path": str(bad_plug), "include_only": 123},
+                            {"path": str(bad_plug), "exclude": ["x", None]},
+                            {"path": str(valid_plug), "include_only": ["valid_*"]},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            audit_dirs = audit_trajectories._collect_json_manifest_dirs(
+                mf_audit,
+                marker_relpaths=audit_trajectories.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+            )
+            self.assertEqual(audit_dirs, [valid_plug])
+
+    def test_rule_file_read_error_marks_rule_totals_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home_read_err"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+            bad_rule = cfg_dir / "GEMINI.md"
+            bad_rule.write_text("placeholder", encoding="utf-8")
+            with (
+                mock.patch.object(Path, "home", return_value=tmp_home),
+                mock.patch.object(
+                    probe_environment,
+                    "_expand_rule_includes",
+                    side_effect=PermissionError("denied"),
+                ),
+            ):
+                err_res = probe_environment.probe_global_configuration_discrepancies({})
+            self.assertTrue(err_res["rule_totals_incomplete"])
+            self.assertIn(str(bad_rule), err_res["incomplete_rule_files"])
+            self.assertIn(
+                "rule_file_read_error", [d["type"] for d in err_res["discrepancies"]]
+            )
+
+    def test_manifest_cache_key_includes_active_ancestors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p_b = tmp_path / "plug_b"
+            p_b.mkdir()
+            (p_b / "plugin.json").write_text("{}", encoding="utf-8")
+            p_c = tmp_path / "plug_c"
+            p_c.mkdir()
+            (p_c / "plugin.json").write_text("{}", encoding="utf-8")
+            m_a = tmp_path / "m_a.json"
+            m_b = tmp_path / "m_b.json"
+            m_c = tmp_path / "m_c.json"
+            m_root = tmp_path / "m_root.json"
+            # Path 1: root -> A -> C -> B (no cycle; C caches B's entry under ancestors {root, A})
+            # Path 2: root -> B -> C -> B (cycle on B; must NOT reuse C's cache from {root, A})
+            m_c.write_text(
+                json.dumps(
+                    {
+                        "inherits": [{"path": str(m_b)}],
+                        "entries": [{"path": str(p_c)}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            m_a.write_text(
+                json.dumps({"inherits": [{"path": str(m_c)}]}), encoding="utf-8"
+            )
+            m_b.write_text(
+                json.dumps({"entries": [{"path": str(p_b)}]}),
+                encoding="utf-8",
+            )
+            m_root.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {"path": str(m_a)},
+                            {"path": str(m_b), "include_only": ["plug_b"]},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state = {
+                "visits": 0,
+                "max_visits": 64,
+                "budget_exceeded": False,
+                "reported_budget_exceeded": False,
+                "cache": {},
+                "hit_cycle": False,
+                "hit_depth_limit": False,
+            }
+            # First visit C via A (ancestors {root, A}) -> caches C with plug_b + plug_c
+            # Then visit B -> C (ancestors {root, B}) -> C->B is a cycle, so C must return only plug_c
+            c_via_a = probe_environment._collect_json_manifest_dirs(
+                m_c,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                _visited={str(m_root.resolve()), str(m_a.resolve())},
+                _depth=2,
+                _state=state,
+            )
+            self.assertEqual({d.name for d in c_via_a}, {"plug_b", "plug_c"})
+            c_via_b = probe_environment._collect_json_manifest_dirs(
+                m_c,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                _visited={str(m_root.resolve()), str(m_b.resolve())},
+                _depth=2,
+                _state=state,
+            )
+            self.assertEqual([d.name for d in c_via_b], ["plug_c"])
+            # Sibling reference with identical ancestor set {root, A} reuses cache (no extra visits)
+            visits_before = state["visits"]
+            c_via_a_again = probe_environment._collect_json_manifest_dirs(
+                m_c,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                _visited={str(m_root.resolve()), str(m_a.resolve())},
+                _depth=2,
+                _state=state,
+            )
+            self.assertEqual({d.name for d in c_via_a_again}, {"plug_b", "plug_c"})
+            self.assertEqual(state["visits"], visits_before + 1)
+
+    def test_ambiguous_mcp_names_passed_for_longest_prefix_matching(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_ag = tmp_path / "ag_ambig"
+            cfg_ag = tmp_ag / "config"
+            plugs_ag = cfg_ag / "plugins"
+            for pname in ("plug_one", "plug_two"):
+                pdir = plugs_ag / pname
+                pdir.mkdir(parents=True)
+                (pdir / "plugin.json").write_text(
+                    json.dumps({"name": pname}), encoding="utf-8"
+                )
+                (pdir / "mcp_config.json").write_text(
+                    json.dumps({"mcpServers": {"shared_srv": {"command": "echo"}}}),
+                    encoding="utf-8",
+                )
+            brain_ag = tmp_ag / "antigravity" / "brain" / "conv-ambig"
+            log_dir = brain_ag / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            ts = "2026-04-01T10:00:00Z"
+            events = [
+                {"type": "USER_INPUT", "timestamp": ts, "content": "check mcp"},
+                {
+                    "type": "agent_response",
+                    "timestamp": ts,
+                    "tool_calls": [
+                        {"name": "mcp_shared_srv_list_items", "args": {}},
+                    ],
+                },
+            ]
+            (log_dir / "transcript_full.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8"
+            )
+            out_dir = tmp_path / "out_ambig"
+            with (
+                mock.patch.object(
+                    audit_trajectories,
+                    "locate_antigravity_dir",
+                    return_value=tmp_ag / "antigravity",
+                ),
+                mock.patch.object(
+                    audit_trajectories,
+                    "locate_brain_directories",
+                    return_value=[tmp_ag / "antigravity" / "brain"],
+                ),
+                mock.patch.object(
+                    audit_trajectories,
+                    "locate_ide_workspace_storage",
+                    return_value=None,
+                ),
+            ):
+                audit_trajectories.run_audit(
+                    output_dir=str(out_dir),
+                    auto_exclude_audit=False,
+                    config_dir=cfg_ag,
+                )
+            summary = json.loads(
+                (out_dir / "trajectory_audit_summary.json").read_text(encoding="utf-8")
+            )
+            cu = summary["customization_usage"]
+            self.assertEqual(cu["mcp_servers"]["shared_srv"]["mcp"], 1)
+            self.assertEqual(cu["plugins"]["plug_one"]["total"], 0)
+            self.assertEqual(cu["plugins"]["plug_two"]["total"], 0)
+
+    def test_stdio_mcp_command_path_requires_executable_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            a_dir = tmp_path / "some_dir"
+            a_dir.mkdir()
+            exec_file = tmp_path / "run_exec.sh"
+            exec_file.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+            exec_file.chmod(0o755)
+
+            servers = {
+                "dir_srv": {"command": str(a_dir)},
+                "exec_srv": {"command": str(exec_file)},
+                "bare_missing": {"command": "definitely_missing_bin_xyz"},
+                "bare_present": {"command": "custom_bin"},
+            }
+            expected_flagged = {"dir_srv", "bare_missing"}
+            if os.name != "nt":
+                non_exec = tmp_path / "not_exec.sh"
+                non_exec.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+                non_exec.chmod(0o644)
+                servers["non_exec_srv"] = {"command": str(non_exec)}
+                expected_flagged.add("non_exec_srv")
+
+            mcp_path = tmp_path / "mcp_config.json"
+            mcp_path.write_text(
+                json.dumps({"mcpServers": servers}),
+                encoding="utf-8",
+            )
+            discs = []
+            probe_environment._audit_mcp_config(
+                mcp_path, {"custom_bin": {"installed": True}}, discs
+            )
+            flagged = {
+                d["server"] for d in discs if d["type"] == "missing_mcp_command_binary"
+            }
+            self.assertEqual(flagged, expected_flagged)
+
+    def test_rule_include_unreadable_fallback_empty_and_24kb_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+            ws_dir = tmp_path / "ws"
+            ws_dir.mkdir()
+
+            # 1) Readable empty include contributes 0 bytes and does not trigger 24KB cap
+            empty_inc = cfg_dir / "empty.md"
+            empty_inc.write_text("", encoding="utf-8")
+            pad = "a" * (probe_environment.RULE_FILE_BYTE_CAP - 5)
+            long_label = "x" * 100
+            gemini_md = cfg_dir / "GEMINI.md"
+            gemini_md.write_text(f"{pad}@[{long_label}](empty.md)", encoding="utf-8")
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res_empty = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=ws_dir
+                )
+            self.assertFalse(res_empty["rule_totals_incomplete"])
+            self.assertEqual(res_empty["total_rule_bytes"], len(pad))
+            self.assertEqual(res_empty["discrepancies"], [])
+
+            # 2) Unreadable primary falls back to readable candidate in search_roots
+            unreadable_primary = cfg_dir / "inc.md"
+            unreadable_primary.write_text("primary", encoding="utf-8")
+            fallback_inc = ws_dir / "inc.md"
+            fallback_inc.write_text("fallback_ok", encoding="utf-8")
+            gemini_md.write_text("head:@[inc](inc.md)", encoding="utf-8")
+            real_open = Path.open
+
+            def fake_open(self_p, *args, **kwargs):
+                if self_p.resolve() == unreadable_primary.resolve():
+                    raise PermissionError("unreadable primary")
+                return real_open(self_p, *args, **kwargs)
+
+            with (
+                mock.patch.object(Path, "home", return_value=tmp_home),
+                mock.patch.object(Path, "open", fake_open),
+            ):
+                res_fb = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=ws_dir
+                )
+            self.assertFalse(res_fb["rule_totals_incomplete"])
+            self.assertEqual(res_fb["total_rule_bytes"], len("head:fallback_ok"))
+            self.assertEqual(res_fb["discrepancies"], [])
+
+            # 3) Unreadable candidate with no readable fallback marks incomplete,
+            # counts only verified expanded output, and does not push over 24KB via raw include text
+            fallback_inc.unlink()
+            gemini_md.write_text(f"{pad}@[{long_label}](inc.md)", encoding="utf-8")
+            with (
+                mock.patch.object(Path, "home", return_value=tmp_home),
+                mock.patch.object(Path, "open", fake_open),
+            ):
+                res_err = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=ws_dir
+                )
+            self.assertTrue(res_err["rule_totals_incomplete"])
+            self.assertIn(str(gemini_md), res_err["incomplete_rule_files"])
+            self.assertEqual(res_err["total_rule_bytes"], len(pad))
+            disc_types = [d["type"] for d in res_err["discrepancies"]]
+            self.assertIn("rule_file_read_error", disc_types)
+            self.assertNotIn("rule_file_over_24kb_cap", disc_types)
+
+    def test_plugin_discovery_uses_full_workspace_chain_while_includes_use_ws_roots(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+
+            repo_root = tmp_path / "repo"
+            (repo_root / ".git").mkdir(parents=True)
+            sub_ws = repo_root / "packages" / "app"
+            sub_ws.mkdir(parents=True)
+
+            # Plugin manifest in workspace (sub_ws) and parent directory (packages)
+            for label, base_dir in (
+                ("ws_plug", sub_ws),
+                ("parent_plug", repo_root / "packages"),
+            ):
+                plug = base_dir / label
+                (plug / "hooks").mkdir(parents=True)
+                (plug / "plugin.json").write_text("{}", encoding="utf-8")
+                (plug / "hooks" / "hooks.json").write_text("{}", encoding="utf-8")
+                (base_dir / ".agents").mkdir(parents=True)
+                (base_dir / ".agents" / "plugins.json").write_text(
+                    json.dumps({"entries": [{"path": str(plug)}]}),
+                    encoding="utf-8",
+                )
+
+            # Include resolution uses ws_roots ([repo_root]) only, not sub_ws
+            (repo_root / "root_only.md").write_text("FROM_ROOT", encoding="utf-8")
+            (sub_ws / "sub_only.md").write_text("FROM_SUB", encoding="utf-8")
+            gemini_md = cfg_dir / "GEMINI.md"
+            gemini_md.write_text(
+                "@[r](root_only.md)|@[s](sub_only.md)", encoding="utf-8"
+            )
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=sub_ws
+                )
+            misplaced_files = {
+                d["file"]
+                for d in res["discrepancies"]
+                if d["type"] == "native_plugin_misplaced_hooks_json"
+            }
+            self.assertIn(
+                str(sub_ws / "ws_plug" / "hooks" / "hooks.json"), misplaced_files
+            )
+            self.assertIn(
+                str(repo_root / "packages" / "parent_plug" / "hooks" / "hooks.json"),
+                misplaced_files,
+            )
+            # root_only.md expanded ("FROM_ROOT"), sub_only.md left literal ("@[s](sub_only.md)")
+            self.assertEqual(
+                res["total_rule_bytes"], len("FROM_ROOT|@[s](sub_only.md)")
             )
 
 

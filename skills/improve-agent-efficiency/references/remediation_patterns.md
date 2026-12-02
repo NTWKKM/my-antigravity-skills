@@ -10,19 +10,20 @@ When auditing agent failures in Antigravity, prioritize zero-token deterministic
 
 ```
 Layer 1: Native Host Tools & Antigravity 2.0 Settings (Zero Token Cost)
-   ├── Install missing host binaries (rg, gh, fd, jq, uv, node, pnpm, go, cargo, dotnet) globally rather than adding prompt workarounds.
-   └── Configure Antigravity 2.0 Settings (Command Allowlist/Denylist, Sandbox Mode, Non-Workspace File Access, Permission Grants).
+   ├── Install missing host binaries (rg, gh, fd, jq, uv, node, pnpm, go, cargo, dotnet, agy) globally rather than adding prompt workarounds.
+   └── Configure Antigravity 2.0 Settings (Tool Execution Policy, Terminal Sandbox, Non-Workspace File Access, Command Allowlist/Denylist, Permission Grants).
 
 Layer 2: Deterministic Lifecycle Hooks (hooks.json — Zero Token Cost)
-   ├── Use PreToolUse (matcher: "run_command") to hard-block ("decision": "deny") or rewrite ("overwrite": {"CommandLine": "..."}) recurring command anti-patterns (e.g., multiline python -c, wrong package manager).
-   └── Use PostToolUse (matcher: "replace_file_content|write_to_file") for automatic formatting/linting instead of spending agent turns.
+   ├── Use PreToolUse (matcher: "run_command") to hard-block ({"decision": "deny", "reason": "..."}) or rewrite ({"decision": "allow", "overwrite": {"CommandLine": "..."}}) recurring command anti-patterns.
+   ├── Use PostToolUse (matcher: "edit_file|write_file|replace_file_content|write_to_file") for automatic formatting/linting instead of spending agent turns.
+   └── Use SessionStart (not PreInvocation) for one-time startup context, since PreInvocation systemMessage steps persist across turns (and ephemeralMessage is deprecated). Place native plugin hooks at <plugin_dir>/hooks.json.
 
-Layer 3: Global Rules (~/.gemini/config/GEMINI.md & AGENTS.md)
-   ├── Enforce cross-project behavioral invariants (File-First Execution SOP, bounded reading).
-   └── Budget Guardrail: Each rule file is hard-capped at 24,000 bytes (truncated on line boundaries above 24 KB) and all always-on rules share a 20,000-token defaultRulesBudget. Always prune or disclose domain rules before adding new lines.
+Layer 3: Global Rules (~/.gemini/config/GEMINI.md, AGENTS.md & rules/*.md)
+   ├── Enforce cross-project behavioral invariants (Heredoc/File-First Execution SOP, bounded read_file, surgical edit_file).
+   └── Budget Guardrail: Each rule file is hard-capped at 24,000 bytes (after @[label](path) include expansion) and always-on rules share a 20,000-token defaultRulesBudget. Disclose domain rules in rules/*.md with 'trigger: model_decision' (standalone GEMINI.md/AGENTS.md do not support frontmatter).
 
 Layer 4: Workspace Customizations (<repo_root>/AGENTS.md & .agents/)
-   └── Deploy project-specific invariants (PYTHONPATH, package manager, solution file, port hygiene, test targets, .agents/skills.json, .agents/hooks.json) locally.
+   └── Deploy project-specific invariants (PYTHONPATH, package manager, solution file, port hygiene, test targets, .agents/skills.json, .agents/plugins.json, .agents/hooks.json) locally.
 ```
 
 ---
@@ -73,14 +74,22 @@ Layer 4: Workspace Customizations (<repo_root>/AGENTS.md & .agents/)
 - **Remediation:**
   - Codify interpreter prefixes in rules (e.g. `bash ./script.sh` or explicit `chmod +x` prior to invocation).
 
+### Archetype 7: Async Task Polling Loops, Persistent Hook Bloat & Agent Tool Collisions
+- **Symptoms:** Consecutive `manage_task(Action="status")` or `sleep` calls burning multi-turn context; linear growth of `SYSTEM_MESSAGE` tokens on every turn; native plugin hooks silently ignored; or `invoke_subagent` failing with `failed to construct executor: tool name conflict: multiple tools resolved with name "read_file"`.
+- **Root Cause:** Polling background commands instead of relying on Antigravity 2.0 reactive wakeup; injecting static reminders via `PreInvocation` `systemMessage` (which persists in conversation history across turns); placing `hooks.json` inside `<plugin_dir>/hooks/hooks.json` in a native plugin; or redeclaring built-in tools (`read_file`, `edit_file`, `write_file`, `run_command`) in custom `agents/*.md` frontmatter.
+- **Remediation:**
+  - **Reactive Async Execution:** Set `NotificationTimeoutSeconds` on non-daemon background `run_command` calls (`IsDaemon: false`), use `schedule` for timers/cron, and end the turn rather than polling `manage_task(Action="status")`.
+  - **Lifecycle Hook Hygiene:** Move one-time session context from `PreInvocation` to `SessionStart`, replace deprecated `ephemeralMessage` with nested `{"systemMessage": {"systemMessage": "..."}}`, and place native plugin hooks at `<plugin_dir>/hooks.json`.
+  - **Custom Agent & MCP Hygiene:** Remove built-in tool names from custom `agents/*.md` `tools:` lists (use capability flags instead), and point remote `mcp_config.json` servers to Streamable HTTP endpoints (`/mcp`) rather than unsupported legacy `/sse` endpoints.
+
 ### Archetype 8: Context Magnification & Token Cost Inefficiency
 - **Symptoms:** High token burn across long conversations, slow response latency, context reaching P90 (>240k tokens).
 - **Root Cause:** In multi-turn agent loops (median ~84 API calls), prompt context is re-processed on every turn, causing a ~90x cumulative context magnification factor. Context input represents **~92.8% – 94.5% of total dollar cost**, while tool call arguments represent **~48.3% of model output tokens**. Visible chat prose is <0.4% of cost.
 - **Remediation:**
-  - **Surgical Diff Tooling (Layer 2/3):** Enforce `replace_file_content` over whole-file `write_to_file`. Replacing a 10-line block consumes ~50 tokens in tool arguments, whereas rewriting an 800-line file consumes ~4,000 output tokens.
-  - **Bounded File Views (Layer 3):** Always use `view_file` with explicit `StartLine` and `EndLine` parameters (or grep/find first) to prevent injecting megabytes of source files into conversation context history.
-  - **Proactive Compaction Gate (Layer 3):** Trigger `/compact` or summarize history when conversation reaches ~20 turns or context approaches P90 (~240k tokens), before the 90x magnification factor multiplies the accumulated context across remaining turns.
-  - **Prefix Cache Stability (Layer 3/4):** Keep invariant rules, skills, and system instructions in stable prefixes so the prompt cache achieves $\ge 93\%$ cache hit rates ($0.25\times$ pricing discount).
+  - **Surgical Diff Tooling (Layer 2/3):** Enforce `edit_file` (or legacy `replace_file_content`) over whole-file `write_file` (`Overwrite: true`). Replacing a 10-line block consumes ~50 tokens in tool arguments, whereas rewriting an 800-line file consumes ~4,000 output tokens.
+  - **Bounded File Reads (Layer 3):** Locate symbols with `rg` first and call `read_file` with explicit `StartLine` and `EndLine` (or `ByteOffset` pagination; Antigravity 2.0 enforces a built-in 800-line / 46,080-byte per-read cap).
+  - **Proactive Compaction & Subagent Delegation (Layer 3):** Trigger `/compact` once conversations exceed ~12–20 turns, and delegate read-only searches or batched edits via `invoke_subagent(Model="flash", Workspace="share")` rather than switching models mid-session so the prompt cache maintains >= 93% cache hit rates.
+  - **Prefix Cache Stability (Layer 3/4):** Keep invariant rules, skills, and system instructions in stable prefixes so prompt caching preserves its pricing discount.
 
 ---
 

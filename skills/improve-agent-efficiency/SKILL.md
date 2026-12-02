@@ -1,6 +1,6 @@
 ---
 name: improve-agent-efficiency
-description: Audits Antigravity agent conversation transcripts, probes host CLI tooling and rule budgets, measures token burn and comparative efficiency gains via conversation-level bootstrap testing, and deploys verified remediations across host binaries, hooks.json, global rules, and workspace AGENTS.md files. Use when the user asks to check token burn, evaluate efficiency gains since a date, audit command failure rates or retry loops across past sessions, or optimize GEMINI.md, AGENTS.md, and hooks.json.
+description: Audits Antigravity 2.0, IDE, and CLI conversation transcripts, validates rule budgets, hooks.json, mcp_config.json, and custom agents, measures API token burn and bootstrap significance, and deploys quad-layer remediations. Use when checking token burn, evaluating efficiency gains since a date, auditing command failures, polling loops, or hook denials across past sessions, or optimizing GEMINI.md, AGENTS.md, and hooks.json.
 ---
 
 # Improve Agent Efficiency
@@ -58,7 +58,7 @@ Resolve `<SkillDir>` to the directory containing this `SKILL.md` file, and set `
      ```
      ```pwsh
      # Windows (PowerShell)
-     py -3.10 "<SkillDir>\scripts\audit_trajectories.py" "<ScratchDir>" --since <YYYY-MM-DD> --compare
+     py -3 "<SkillDir>\scripts\audit_trajectories.py" "<ScratchDir>" --since <YYYY-MM-DD> --compare
      ```
    - If the user already specified a repository (`--repo <name>`) or date window (`--since <date>`), proceed directly to Phase 1.
 
@@ -83,14 +83,14 @@ Run both [`scripts/probe_environment.py`](scripts/probe_environment.py) and [`sc
 
 ```bash
 # macOS / Linux (POSIX)
-python3 "<SkillDir>/scripts/probe_environment.py" "<ScratchDir>"
+python3 "<SkillDir>/scripts/probe_environment.py" "<ScratchDir>" --workspace "<active_workspace>"
 python3 "<SkillDir>/scripts/audit_trajectories.py" "<ScratchDir>" --since <YYYY-MM-DD> --repo <target_repo>
 ```
 
 ```pwsh
 # Windows (PowerShell)
-py -3.10 "<SkillDir>\scripts\probe_environment.py" "<ScratchDir>"
-py -3.10 "<SkillDir>\scripts\audit_trajectories.py" "<ScratchDir>" --since <YYYY-MM-DD> --repo <target_repo>
+py -3 "<SkillDir>\scripts\probe_environment.py" "<ScratchDir>" --workspace "<active_workspace>"
+py -3 "<SkillDir>\scripts\audit_trajectories.py" "<ScratchDir>" --since <YYYY-MM-DD> --repo <target_repo>
 ```
 
 #### Supported Mining Flags (`audit_trajectories.py`)
@@ -109,19 +109,19 @@ py -3.10 "<SkillDir>\scripts\audit_trajectories.py" "<ScratchDir>" --since <YYYY
 
 Inspect `<ScratchDir>/host_environment_probe.json` and `<ScratchDir>/trajectory_audit_summary.json` (see [`references/metrics_and_schema.md`](references/metrics_and_schema.md) for field definitions):
 
-1. **Host & Rule Budget Findings (`host_environment_probe.json`):**
-   - Check missing CLI tools (`rg`, `fd`, `jq`, `gh`, `uv`, `pnpm`, `agy`, runtimes) and stream encoding status.
-   - Check `configuration_audit.discrepancies` for false negatives (tools declared missing in `GEMINI.md` that are installed on `PATH`) and rule budget violations (`rule_file_over_24kb_cap` exceeding Antigravity's `24,000`-byte per-file truncation limit or `aggregate_rules_over_token_budget` exceeding the `20,000`-token `defaultRulesBudget`).
-2. **High-Friction Incident Chains (`trajectory_audit_summary.json`):**
+1. **Host, Rule Budget & Customization Findings (`host_environment_probe.json`):**
+   - Check missing CLI tools (`rg`, `fd`, `jq`, `gh`, `uv`, `pnpm`, `agy`, runtimes), Antigravity 2.0/IDE/CLI surface directories, and stream encoding status.
+   - Check `configuration_audit.discrepancies` for false negatives, rule budget violations (`rule_file_over_24kb_cap` after expanding `@[label](path)` includes or `aggregate_rules_over_token_budget` across always-on rules; `trigger: model_decision` rules are progressively disclosed and exempt), standalone `GEMINI.md`/`AGENTS.md` frontmatter mistakes, `hooks.json` structural or legacy-only matcher gaps (`legacy_only_hook_matcher`, `native_plugin_misplaced_hooks_json`, `deprecated_ephemeral_message_hook`), unsupported `mcp_config.json` `/sse` endpoints, and custom `agents/*.md` built-in tool name conflicts.
+2. **High-Friction Incident Chains & Antigravity 2.0 Telemetry (`trajectory_audit_summary.json`):**
    - Inspect `high_friction_incidents` where `retry_count >= 1`, `resolved: false`, or `intervening_file_writes` is non-empty.
-   - Check `missing_dependency_details.by_repo` and `inline_failures_by_class` to distinguish workspace-local environment gaps from global shell syntax issues.
+   - Check `missing_dependency_details.by_repo`, `inline_failures_by_class`, `polling_loops` (consecutive `manage_task(Action="status")` polls), `async_command_hygiene` (background commands missing `NotificationTimeoutSeconds`), `hook_overwrites`, and `orchestration_telemetry` (`invoke_subagent` `Model`/`Workspace` mix, `run_workflow`, `swarm`).
 
 ### Phase 3: Targeted Forensic Sampling
 
 For recurring incident categories, sample the raw conversation log:
 1. Take `conversation_id` and `initial_step` from the incident entry.
 2. Locate `<appDataDir>/brain/<conversation_id>/.system_generated/logs/transcript_full.jsonl` (fallback to `transcript.jsonl` only if `transcript_full.jsonl` is absent).
-3. Use bounded `view_file` (`StartLine` / `EndLine` around `initial_step`) to verify the exact command, stderr traceback, and recovery action.
+3. Use bounded `read_file` (`StartLine` / `EndLine` or `ByteOffset` around `initial_step`) to verify the exact command, stderr traceback, and recovery action.
 
 ### Phase 4: Quad-Layer Remediation Deployment
 
@@ -130,19 +130,20 @@ Consult [`references/remediation_patterns.md`](references/remediation_patterns.m
 1. **Layer 1 — Host Tooling & Antigravity 2.0 Settings (Zero Token Cost):**
    - Install missing CLI binaries requested by agents (`brew install <pkg>`, `winget install --id <Id>`).
    - Set persistent UTF-8 stream variables (`PYTHONIOENCODING=utf-8`).
-   - Recommend Antigravity 2.0 Settings (Command Allowlist/Denylist, Sandbox Mode, Permission Grants) where appropriate.
+   - Align Antigravity 2.0 Settings (`Tool Execution Policy`: `always-proceed` / `proceed-in-sandbox` / `request-review` / `strict`, `Terminal Sandbox`, `Non-Workspace File Access`, `Command Allowlist / Denylist`, and global or project-scoped `Permission Grants`).
 2. **Layer 2 — Deterministic Lifecycle Hooks (`hooks.json` — Zero Token Cost):**
-   - Use `PreToolUse` (`matcher: "run_command"`) to deterministically deny (`"decision": "deny"`) or rewrite (`"overwrite": {...}`) recurring command mistakes (such as multi-line `python -c` or wrong package managers).
-   - Use `PostToolUse` (`matcher: "replace_file_content|write_to_file"`) for automatic formatting/linting.
-3. **Layer 3 — Global Rules (`~/.gemini/config/GEMINI.md` & `AGENTS.md`):**
-   - Fix false binary claims, enforce the File-First Execution SOP, and verify that every rule file stays strictly under **`24,000` bytes** and total always-on rules remain under **`20,000` tokens**.
+   - Use `PreToolUse` (`matcher: "run_command"`) to deterministically deny (`{"decision": "deny", "reason": "..."}`) or rewrite (`{"decision": "allow", "overwrite": {"CommandLine": "..."}}`) recurring command mistakes.
+   - Use `PostToolUse` (`matcher: "edit_file|write_file|replace_file_content|write_to_file"`) for automatic formatting/linting across Antigravity 2.0 and legacy surfaces.
+   - Use `SessionStart` for one-time startup context rather than `PreInvocation` `systemMessage` (which persists across turns; avoid deprecated `ephemeralMessage`), and place native plugin hooks directly at `<plugin_dir>/hooks.json`.
+3. **Layer 3 — Global Rules (`~/.gemini/config/GEMINI.md`, `AGENTS.md` & `rules/*.md`):**
+   - Fix false binary claims, keep standalone `GEMINI.md`/`AGENTS.md` frontmatter-free, disclose domain rules in `rules/*.md` with `trigger: model_decision`, and verify that every rule file stays within **`24,000` expanded bytes** (`<= 24,000`) and always-on rules remain within **`20,000` tokens** (`<= 20,000`).
 4. **Layer 4 — Workspace Customizations (`<repo_root>/AGENTS.md` & `.agents/`):**
-   - Codify repo-specific runtime pinning (`uv run`, `pnpm`), `PYTHONPATH`, build/test commands, pre-build process cleanup, and `.agents/skills.json` or `.agents/hooks.json` using the templates in [`references/remediation_patterns.md`](references/remediation_patterns.md).
+   - Codify repo-specific runtime pinning (`uv run`, `pnpm`), `PYTHONPATH`, build/test commands, pre-build process cleanup, and `.agents/skills.json`, `.agents/plugins.json`, or `.agents/hooks.json` using the templates in [`references/remediation_patterns.md`](references/remediation_patterns.md).
 
 ### Phase 5: Verification Gate
 
 Verify every applied change before finishing the turn:
 1. **Host Binaries:** Run `<binary> --version` and confirm exit code `0`.
-2. **Rule Budgets & Hooks:** Re-run `probe_environment.py "<ScratchDir>"` to confirm `discrepancies` is empty and all rule files are `< 24,000` bytes.
+2. **Rule Budgets & Hooks:** Re-run `probe_environment.py "<ScratchDir>" --workspace "<workspace>"` separately for every directly modified workspace in Phase 4 and—when global rules were edited—for every workspace in the audit scope (each run accepts only one `--workspace`); run `probe_environment.py "<ScratchDir>"` without `--workspace` only when no workspace is in scope. For each probe, confirm `discrepancies` is empty, `rule_totals_incomplete` is `false`, and all rule files are `<= 24,000` expanded bytes.
 3. **Workspace Commands:** Execute the target repository's test/lint commands to confirm zero regression.
 4. **Report:** Present the comparative metrics, root-cause incident trace, and verified remediations to the user.
