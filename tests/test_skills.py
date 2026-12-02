@@ -3698,7 +3698,7 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                 [d["type"] for d in discs],
             )
 
-            # Malformed inherits / entries in plugins.json record discrepancies and do not crash run_probe
+            # Malformed inherits / entries (including explicit JSON null) record discrepancies and do not crash run_probe
             (cfg_dir / "plugins.json").write_text(
                 json.dumps({"inherits": 123, "entries": "not-a-list"}),
                 encoding="utf-8",
@@ -3715,8 +3715,96 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             ]
             self.assertEqual(len(invalid_discs), 2)
 
+            (cfg_dir / "plugins.json").write_text(
+                json.dumps({"inherits": None, "entries": None}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                probe_null_res = (
+                    probe_environment.probe_global_configuration_discrepancies({})
+                )
+            null_discs = [
+                d
+                for d in probe_null_res["discrepancies"]
+                if d["type"] == "invalid_manifest_field"
+            ]
+            self.assertEqual(len(null_discs), 2)
+
+            # Depth-safe cache: shared manifest visited first near depth limit (descendant skipped)
+            # must NOT poison a later shallower visit to the same manifest.
+            deep_plug = tmp_path / "deep_plug"
+            deep_plug.mkdir()
+            (deep_plug / "plugin.json").write_text(
+                json.dumps({"name": "deep_plug"}), encoding="utf-8"
+            )
+            leaf_m = tmp_path / "depth_leaf.json"
+            leaf_m.write_text(
+                json.dumps({"entries": [{"path": str(deep_plug)}]}), encoding="utf-8"
+            )
+            mid_m = tmp_path / "depth_mid.json"
+            mid_m.write_text(
+                json.dumps({"inherits": [{"path": str(leaf_m)}]}), encoding="utf-8"
+            )
+            shared_top = tmp_path / "depth_shared.json"
+            shared_top.write_text(
+                json.dumps({"inherits": [{"path": str(mid_m)}]}), encoding="utf-8"
+            )
+            # Build a 7-hop chain leading to shared_top so shared_top is visited at depth 7
+            # (mid_m at depth 8, leaf_m at depth 9 -> skipped), followed by a direct visit at depth 1.
+            prev_m = shared_top
+            for idx in range(6, 0, -1):
+                hop = tmp_path / f"hop_{idx}.json"
+                hop.write_text(
+                    json.dumps({"inherits": [{"path": str(prev_m)}]}), encoding="utf-8"
+                )
+                prev_m = hop
+            depth_root = tmp_path / "depth_root.json"
+            depth_root.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {"path": str(prev_m)},
+                            {"path": str(shared_top)},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for mod in (audit_trajectories, probe_environment):
+                depth_dirs = mod._collect_json_manifest_dirs(
+                    depth_root, marker_relpaths=mod.NATIVE_PLUGIN_MANIFEST_RELPATHS
+                )
+                self.assertEqual([d.name for d in depth_dirs], ["deep_plug"])
+
+            # Repeated inheritance amplification with non-empty leaf must stay deduplicated and bounded
+            amp_leaf = tmp_path / "amp_7.json"
+            amp_leaf.write_text(
+                json.dumps({"entries": [{"path": str(deep_plug)}]}), encoding="utf-8"
+            )
+            prev_amp = amp_leaf
+            for lvl in range(6, -1, -1):
+                m_lvl = tmp_path / f"amp_{lvl}.json"
+                m_lvl.write_text(
+                    json.dumps(
+                        {"inherits": [{"path": str(prev_amp)} for _ in range(10)]}
+                    ),
+                    encoding="utf-8",
+                )
+                prev_amp = m_lvl
+            amp_discs = []
+            amp_dirs = probe_environment._collect_json_manifest_dirs(
+                prev_amp,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                discrepancies=amp_discs,
+            )
+            self.assertLessEqual(len(amp_dirs), 1)
+            self.assertIn(
+                "manifest_inheritance_limit_exceeded",
+                [d["type"] for d in amp_discs],
+            )
+
     def test_probe_raw_include_larger_than_cap_expands_under_cap(self):
-        """Raw include text > 24KB that expands to < 24KB must not be flagged as rule_file_over_24kb_cap."""
+        """Raw include text > 24KB (and even > 256KiB input limit) must not be misreported as rule_file_over_24kb_cap."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_home = Path(tmp) / "home"
             cfg_dir = tmp_home / ".gemini" / "config"
@@ -3740,6 +3828,23 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             self.assertNotIn("rule_file_over_24kb_cap", disc_types)
             self.assertEqual(res["always_on_rule_bytes"], 2)
             self.assertFalse(res["rule_totals_incomplete"])
+
+            # Exceeding MAX_RULE_INCLUDE_INPUT_BYTES mid-directive must be reported as incomplete, not > 24KB cap
+            huge_label = "x" * (probe_environment.MAX_RULE_INCLUDE_INPUT_BYTES + 1024)
+            (inc_dir / "huge_wrapper.md").write_text(
+                f"@[{huge_label}](inc/tiny.md)", encoding="utf-8"
+            )
+            (cfg_dir / "GEMINI.md").write_text(
+                "@[wrap](inc/huge_wrapper.md)", encoding="utf-8"
+            )
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                huge_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            huge_disc_types = [d["type"] for d in huge_res["discrepancies"]]
+            self.assertNotIn("rule_file_over_24kb_cap", huge_disc_types)
+            self.assertIn("rule_include_expansion_limit_exceeded", huge_disc_types)
+            self.assertTrue(huge_res["rule_totals_incomplete"])
 
 
 if __name__ == "__main__":

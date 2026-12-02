@@ -317,6 +317,13 @@ def _expand_rule_includes_impl(
                             raw_bytes = raw_bytes[:input_remaining]
                         state["input_bytes"] += len(raw_bytes)
                         inc_text = raw_bytes.decode("utf-8", errors="ignore")
+                        if hit_input_limit:
+                            last_match_end = 0
+                            for m_inc in RULE_INCLUDE_RE.finditer(inc_text):
+                                last_match_end = m_inc.end()
+                            unclosed_idx = inc_text.find("@[", last_match_end)
+                            if unclosed_idx != -1:
+                                inc_text = inc_text[:unclosed_idx]
                     else:
                         inc_text = cand.read_text(encoding="utf-8", errors="ignore")
                     next_visited = set(next_base_visited)
@@ -506,9 +513,11 @@ def _collect_json_manifest_dirs(
             "reported_budget_exceeded": False,
             "cache": {},
         }
+    if _depth > 8:
+        _state["hit_depth_limit"] = True
+        return []
     if (
-        _depth > 8
-        or _state["budget_exceeded"]
+        _state["budget_exceeded"]
         or not manifest_file.exists()
         or not manifest_file.is_file()
     ):
@@ -555,22 +564,34 @@ def _collect_json_manifest_dirs(
         return []
 
     prev_hit_cycle = _state.get("hit_cycle", False)
+    prev_hit_depth_limit = _state.get("hit_depth_limit", False)
     _state["hit_cycle"] = False
+    _state["hit_depth_limit"] = False
     discovered = []
+    seen_discovered = set()
 
-    raw_inherits = data.get("inherits")
-    if raw_inherits is None:
+    def _add_discovered(dpath):
+        try:
+            rd = str(dpath.resolve())
+        except OSError:
+            rd = str(dpath)
+        if rd not in seen_discovered:
+            seen_discovered.add(rd)
+            discovered.append(dpath)
+
+    if "inherits" not in data:
         inherits_list = []
-    elif isinstance(raw_inherits, list):
-        inherits_list = raw_inherits
+    elif isinstance(data["inherits"], list):
+        inherits_list = data["inherits"]
     else:
         inherits_list = []
         if discrepancies is not None:
+            raw_inherits = data["inherits"]
             discrepancies.append(
                 {
                     "type": "invalid_manifest_field",
                     "file": str(manifest_file),
-                    "finding": f"{manifest_file.name} field 'inherits' must be a JSON array, got {type(raw_inherits).__name__}.",
+                    "finding": f"{manifest_file.name} field 'inherits' must be a JSON array, got {'null' if raw_inherits is None else type(raw_inherits).__name__}.",
                     "remediation": f"Update 'inherits' in {manifest_file.name} to a JSON array of inheritance objects.",
                 }
             )
@@ -602,22 +623,22 @@ def _collect_json_manifest_dirs(
                 continue
             if exc_list and _matches_any_pattern(cname, exc_list):
                 continue
-            discovered.append(child_dir)
+            _add_discovered(child_dir)
 
     top_exclude = data.get("exclude")
-    raw_entries = data.get("entries")
-    if raw_entries is None:
+    if "entries" not in data:
         entries_list = []
-    elif isinstance(raw_entries, list):
-        entries_list = raw_entries
+    elif isinstance(data["entries"], list):
+        entries_list = data["entries"]
     else:
         entries_list = []
         if discrepancies is not None:
+            raw_entries = data["entries"]
             discrepancies.append(
                 {
                     "type": "invalid_manifest_field",
                     "file": str(manifest_file),
-                    "finding": f"{manifest_file.name} field 'entries' must be a JSON array, got {type(raw_entries).__name__}.",
+                    "finding": f"{manifest_file.name} field 'entries' must be a JSON array, got {'null' if raw_entries is None else type(raw_entries).__name__}.",
                     "remediation": f"Update 'entries' in {manifest_file.name} to a JSON array of entry objects.",
                 }
             )
@@ -717,13 +738,15 @@ def _collect_json_manifest_dirs(
                     discovered.append(cand_dir)
 
     subtree_hit_cycle = _state.get("hit_cycle", False)
+    subtree_hit_depth_limit = _state.get("hit_depth_limit", False)
     if (
         not _state["budget_exceeded"]
         and not subtree_hit_cycle
-        and (not inherits_list or _depth < 8)
+        and not subtree_hit_depth_limit
     ):
         _state["cache"][cache_key] = list(discovered)
     _state["hit_cycle"] = prev_hit_cycle or subtree_hit_cycle
+    _state["hit_depth_limit"] = prev_hit_depth_limit or subtree_hit_depth_limit
     return discovered
 
 

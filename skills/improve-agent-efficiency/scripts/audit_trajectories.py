@@ -951,9 +951,11 @@ def _collect_json_manifest_dirs(
             "budget_exceeded": False,
             "cache": {},
         }
+    if _depth > 8:
+        _state["hit_depth_limit"] = True
+        return []
     if (
-        _depth > 8
-        or _state["budget_exceeded"]
+        _state["budget_exceeded"]
         or not manifest_file.exists()
         or not manifest_file.is_file()
     ):
@@ -990,8 +992,21 @@ def _collect_json_manifest_dirs(
         return []
 
     prev_hit_cycle = _state.get("hit_cycle", False)
+    prev_hit_depth_limit = _state.get("hit_depth_limit", False)
     _state["hit_cycle"] = False
+    _state["hit_depth_limit"] = False
     discovered = []
+    seen_discovered = set()
+
+    def _add_discovered(dpath):
+        try:
+            rd = str(dpath.resolve())
+        except OSError:
+            rd = str(dpath)
+        if rd not in seen_discovered:
+            seen_discovered.add(rd)
+            discovered.append(dpath)
+
     raw_inherits = data.get("inherits")
     inherits_list = raw_inherits if isinstance(raw_inherits, list) else []
     for inh in inherits_list:
@@ -1020,7 +1035,7 @@ def _collect_json_manifest_dirs(
                 continue
             if exc_list and _matches_any_pattern(cname, exc_list):
                 continue
-            discovered.append(child_dir)
+            _add_discovered(child_dir)
 
     top_exclude = data.get("exclude")
     raw_entries = data.get("entries")
@@ -1120,13 +1135,15 @@ def _collect_json_manifest_dirs(
                     discovered.append(cand_dir)
 
     subtree_hit_cycle = _state.get("hit_cycle", False)
+    subtree_hit_depth_limit = _state.get("hit_depth_limit", False)
     if (
         not _state["budget_exceeded"]
         and not subtree_hit_cycle
-        and (not inherits_list or _depth < 8)
+        and not subtree_hit_depth_limit
     ):
         _state["cache"][cache_key] = list(discovered)
     _state["hit_cycle"] = prev_hit_cycle or subtree_hit_cycle
+    _state["hit_depth_limit"] = prev_hit_depth_limit or subtree_hit_depth_limit
     return discovered
 
 
