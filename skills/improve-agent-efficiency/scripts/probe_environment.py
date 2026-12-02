@@ -316,7 +316,11 @@ def _expand_rule_includes_impl(
                             hit_input_limit = True
                             raw_bytes = raw_bytes[:input_remaining]
                         state["input_bytes"] += len(raw_bytes)
-                        inc_text = raw_bytes.decode("utf-8", errors="ignore")
+                        inc_text = (
+                            raw_bytes.decode("utf-8", errors="ignore")
+                            .replace("\r\n", "\n")
+                            .replace("\r", "\n")
+                        )
                         if hit_input_limit:
                             last_match_end = 0
                             for m_inc in RULE_INCLUDE_RE.finditer(inc_text):
@@ -553,6 +557,7 @@ def _collect_json_manifest_dirs(
 
     cache_key = (
         resolved_mf,
+        str(manifest_file.parent),
         _depth,
         str(fallback_root) if fallback_root is not None else "",
         tuple(marker_relpaths or ()),
@@ -581,9 +586,28 @@ def _collect_json_manifest_dirs(
             rd = str(dpath.resolve())
         except OSError:
             rd = str(dpath)
-        if rd not in seen_discovered:
-            seen_discovered.add(rd)
+        key = (dpath.name, rd)
+        if key not in seen_discovered:
+            seen_discovered.add(key)
             discovered.append(dpath)
+
+    def _validate_filter_field(obj, field_name, field_label=None):
+        if field_name not in obj:
+            return [], True
+        raw_val = obj[field_name]
+        if isinstance(raw_val, list):
+            return raw_val, True
+        if discrepancies is not None:
+            label = field_label or field_name
+            discrepancies.append(
+                {
+                    "type": "invalid_manifest_field",
+                    "file": str(manifest_file),
+                    "finding": f"{manifest_file.name} field '{label}' must be a JSON array, got {'null' if raw_val is None else type(raw_val).__name__}.",
+                    "remediation": f"Update '{label}' in {manifest_file.name} to a JSON array of pattern strings.",
+                }
+            )
+        return [], False
 
     if "inherits" not in data:
         inherits_list = []
@@ -607,13 +631,19 @@ def _collect_json_manifest_dirs(
             break
         if not isinstance(inh, dict):
             continue
+        inc_only, inc_valid = _validate_filter_field(
+            inh, "include_only", "inherits[].include_only"
+        )
+        exc_list, exc_valid = _validate_filter_field(
+            inh, "exclude", "inherits[].exclude"
+        )
+        if not inc_valid or not exc_valid:
+            continue
         inh_path = _resolve_manifest_path(
             inh.get("path"), manifest_file, fallback_root=fallback_root
         )
         if inh_path is None:
             continue
-        inc_only = inh.get("include_only")
-        exc_list = inh.get("exclude")
         for child_dir in _collect_json_manifest_dirs(
             inh_path,
             fallback_root=fallback_root,
@@ -631,7 +661,7 @@ def _collect_json_manifest_dirs(
                 continue
             _add_discovered(child_dir)
 
-    top_exclude = data.get("exclude")
+    top_exclude, _ = _validate_filter_field(data, "exclude")
     if "entries" not in data:
         entries_list = []
     elif isinstance(data["entries"], list):
@@ -652,14 +682,20 @@ def _collect_json_manifest_dirs(
     for ent in entries_list:
         if not isinstance(ent, dict):
             continue
+        inc_only, inc_valid = _validate_filter_field(
+            ent, "include_only", "entries[].include_only"
+        )
+        exc_list, exc_valid = _validate_filter_field(
+            ent, "exclude", "entries[].exclude"
+        )
+        if not inc_valid or not exc_valid:
+            continue
         ent_raw = _resolve_manifest_path(
             ent.get("path"), manifest_file, fallback_root=fallback_root
         )
         ent_dir = _normalize_manifest_entry_dir(ent_raw, marker_relpaths)
         if ent_dir is None or not ent_dir.exists() or not ent_dir.is_dir():
             continue
-        inc_only = ent.get("include_only")
-        exc_list = ent.get("exclude")
         if _has_customization_marker(ent_dir, marker_relpaths):
             ename = ent_dir.name
             if inc_only and not _matches_any_pattern(ename, inc_only):
@@ -1347,6 +1383,8 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                 always_on_rule_bytes += expanded_bytes
 
             if over_cap or expanded_bytes > RULE_FILE_BYTE_CAP:
+                if str(rf) not in incomplete_rule_files:
+                    incomplete_rule_files.append(str(rf))
                 discrepancies.append(
                     {
                         "type": "rule_file_over_24kb_cap",
@@ -1356,7 +1394,8 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                     }
                 )
             if visit_limit_exceeded:
-                incomplete_rule_files.append(str(rf))
+                if str(rf) not in incomplete_rule_files:
+                    incomplete_rule_files.append(str(rf))
                 discrepancies.append(
                     {
                         "type": "rule_include_expansion_limit_exceeded",

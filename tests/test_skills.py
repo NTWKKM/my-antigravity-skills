@@ -3,6 +3,7 @@
 
 import io
 import json
+import shlex
 import sys
 import tempfile
 import unittest
@@ -3560,7 +3561,7 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             # while unrelated standalone helper stays 'helper'.
             self.assertEqual(
                 audit_trajectories.extract_command_script_targets(
-                    f"python3 {helper_dir / 'scripts' / 'run.py'}",
+                    f"python3 {shlex.quote(str(helper_dir / 'scripts' / 'run.py'))}",
                     skill_paths=inst["skill_paths"],
                 ),
                 [("skills", "demo:helper")],
@@ -3818,7 +3819,7 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                 marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
                 discrepancies=amp_discs,
             )
-            self.assertLessEqual(len(amp_dirs), 1)
+            self.assertEqual(amp_dirs, [deep_plug])
             self.assertIn(
                 "manifest_inheritance_limit_exceeded",
                 [d["type"] for d in amp_discs],
@@ -3899,6 +3900,307 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                 split_res["always_on_rule_bytes"], probe_environment.RULE_FILE_BYTE_CAP
             )
             self.assertTrue(split_res["rule_totals_incomplete"])
+
+    def test_colliding_mcp_servers_manifest_skill_paths_and_nongit_workspaces(self):
+        """Colliding MCP names stay distinct, manifest skills populate skill_paths, and non-git workspaces are searched."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = tmp_path / "config"
+            (cfg / "plugins" / "alpha").mkdir(parents=True)
+            (cfg / "plugins" / "alpha" / "plugin.json").write_text(
+                json.dumps({"name": "alpha"}), encoding="utf-8"
+            )
+            (cfg / "plugins" / "alpha" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"search": {"command": "a"}}}),
+                encoding="utf-8",
+            )
+            (cfg / "plugins" / "beta").mkdir(parents=True)
+            (cfg / "plugins" / "beta" / "plugin.json").write_text(
+                json.dumps({"name": "beta"}), encoding="utf-8"
+            )
+            (cfg / "plugins" / "beta" / "mcp_config.json").write_text(
+                json.dumps(
+                    {"mcpServers": {"search": {"command": "b", "disabled": True}}}
+                ),
+                encoding="utf-8",
+            )
+            (cfg / "plugins" / "gamma").mkdir(parents=True)
+            (cfg / "plugins" / "gamma" / "plugin.json").write_text(
+                json.dumps({"name": "gamma"}), encoding="utf-8"
+            )
+            (cfg / "plugins" / "gamma" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"unique_srv": {"command": "g"}}}),
+                encoding="utf-8",
+            )
+
+            # Standalone manifest skill outside /skills/ plus plugin skill overlap check
+            ext_skill = tmp_path / "ext_custom" / "my_tool"
+            ext_skill.mkdir(parents=True)
+            (ext_skill / "SKILL.md").write_text("# my_tool", encoding="utf-8")
+            p_skill = cfg / "plugins" / "alpha" / "skills" / "shared_skill"
+            p_skill.mkdir(parents=True)
+            (p_skill / "SKILL.md").write_text("# shared", encoding="utf-8")
+            (cfg / "skills.json").write_text(
+                json.dumps(
+                    {"entries": [{"path": str(ext_skill)}, {"path": str(p_skill)}]}
+                ),
+                encoding="utf-8",
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(config_dir=cfg)
+            self.assertIn("alpha_search", inst["mcp_servers"])
+            self.assertIn("beta_search", inst["mcp_servers"])
+            self.assertTrue(inst["mcp_servers"]["alpha_search"]["enabled"])
+            self.assertFalse(inst["mcp_servers"]["beta_search"]["enabled"])
+            self.assertIn("unique_srv", inst["mcp_servers"])
+            self.assertEqual(
+                inst["mcp_alias_to_server"]["gamma_unique_srv"], "unique_srv"
+            )
+            self.assertEqual(
+                inst["mcp_alias_to_server"]["alpha_search"], "alpha_search"
+            )
+            self.assertEqual(inst["mcp_alias_to_server"]["beta_search"], "beta_search")
+
+            # Standalone manifest skill directory registered; plugin-qualified skill preserved
+            self.assertEqual(
+                audit_trajectories.extract_command_script_targets(
+                    f"python3 {shlex.quote(str(ext_skill / 'run.py'))}",
+                    skill_paths=inst["skill_paths"],
+                ),
+                [("skills", "my_tool")],
+            )
+            self.assertEqual(
+                audit_trajectories.extract_command_script_targets(
+                    f"python3 {shlex.quote(str(p_skill / 'run.py'))}",
+                    skill_paths=inst["skill_paths"],
+                ),
+                [("skills", "alpha:shared_skill")],
+            )
+
+            # Aggregation attributes colliding qualified aliases to distinct records and parent plugins
+            usage = audit_trajectories.aggregate_customization_usage(
+                [
+                    {
+                        "id": "c1",
+                        "customization_events": [
+                            ("mcp_servers", "alpha_search", "mcp"),
+                            ("mcp_servers", "beta_search", "mcp"),
+                            ("mcp_servers", "gamma_unique_srv", "mcp"),
+                        ],
+                    }
+                ],
+                installed=inst,
+            )
+            self.assertEqual(usage["mcp_servers"]["alpha_search"]["mcp"], 1)
+            self.assertEqual(usage["mcp_servers"]["beta_search"]["mcp"], 1)
+            self.assertEqual(usage["mcp_servers"]["unique_srv"]["mcp"], 1)
+            self.assertEqual(usage["plugins"]["alpha"]["mcp"], 1)
+            self.assertEqual(usage["plugins"]["beta"]["mcp"], 1)
+            self.assertEqual(usage["plugins"]["gamma"]["mcp"], 1)
+
+            # Direct MCP tool call matching discovered alias name (gamma_unique_srv)
+            brain_dir = tmp_path / "brain"
+            conv_dir = brain_dir / "conv-mcp" / ".system_generated" / "logs"
+            conv_dir.mkdir(parents=True)
+            steps = [
+                {
+                    "type": "user_input",
+                    "timestamp": "2026-12-01T10:00:00Z",
+                    "content": "query",
+                },
+                {
+                    "type": "agent_response",
+                    "timestamp": "2026-12-01T10:00:01Z",
+                    "tool_calls": [
+                        {"name": "mcp_gamma_unique_srv_query", "args": {}},
+                    ],
+                },
+            ]
+            (conv_dir / "transcript_full.jsonl").write_text(
+                "\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8"
+            )
+            all_mcp_names = list(
+                dict.fromkeys(
+                    list(inst["mcp_servers"].keys())
+                    + list(inst["mcp_alias_to_server"].keys())
+                )
+            )
+            convs, _ = audit_trajectories.parse_conversations(
+                brain_dirs=[brain_dir],
+                candidate_repos={},
+                mcp_server_names=all_mcp_names,
+            )
+            self.assertIn(
+                ("mcp_servers", "gamma_unique_srv", "mcp"),
+                convs[0]["customization_events"],
+            )
+
+    def test_probe_manifest_filters_crlf_cache_key_alias_dedup_and_24kb_incomplete(
+        self,
+    ):
+        """Malformed filters skip safely, CRLF normalizes, symlinked manifests cache per parent, aliases survive dedup, and >24KB marks incomplete."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+
+            # 1) Malformed filter on normalized entry skips entry and continues auditing valid entry
+            valid_plug = tmp_path / "valid_plug"
+            valid_plug.mkdir()
+            (valid_plug / "plugin.json").write_text(
+                json.dumps({"name": "valid_plug"}), encoding="utf-8"
+            )
+            bad_plug = tmp_path / "bad_plug"
+            bad_plug.mkdir()
+            (bad_plug / "plugin.json").write_text(
+                json.dumps({"name": "bad_plug"}), encoding="utf-8"
+            )
+            m_filters = tmp_path / "filters.json"
+            m_filters.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": str(bad_plug / "plugin.json"),
+                                "include_only": "not-an-array",
+                            },
+                            {"path": str(valid_plug), "include_only": ["valid_*"]},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            discs = []
+            dirs = probe_environment._collect_json_manifest_dirs(
+                m_filters,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                discrepancies=discs,
+            )
+            self.assertEqual(dirs, [valid_plug])
+            self.assertIn("invalid_manifest_field", [d["type"] for d in discs])
+
+            # 2) CRLF in included file matches LF root accounting
+            inc_dir = cfg_dir / "inc"
+            inc_dir.mkdir()
+            (inc_dir / "crlf.md").write_bytes(b"line1\r\nline2\r\n")
+            (cfg_dir / "GEMINI.md").write_text("@[c](inc/crlf.md)", encoding="utf-8")
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                crlf_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            self.assertEqual(crlf_res["always_on_rule_bytes"], len(b"line1\nline2\n"))
+            self.assertFalse(crlf_res["rule_totals_incomplete"])
+
+            # 3) Exact 24,000 bytes is complete; 24,001 bytes marks rule_totals_incomplete
+            (cfg_dir / "GEMINI.md").write_text(
+                "a" * probe_environment.RULE_FILE_BYTE_CAP, encoding="utf-8"
+            )
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                exact_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            self.assertFalse(exact_res["rule_totals_incomplete"])
+            self.assertNotIn(
+                "rule_file_over_24kb_cap",
+                [d["type"] for d in exact_res["discrepancies"]],
+            )
+
+            (cfg_dir / "GEMINI.md").write_text(
+                "a" * (probe_environment.RULE_FILE_BYTE_CAP + 1), encoding="utf-8"
+            )
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                over_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            self.assertTrue(over_res["rule_totals_incomplete"])
+            self.assertIn(str(cfg_dir / "GEMINI.md"), over_res["incomplete_rule_files"])
+            self.assertIn(
+                "rule_file_over_24kb_cap",
+                [d["type"] for d in over_res["discrepancies"]],
+            )
+
+            # 4) Symlinked manifest cache key includes lexical parent + alias dedup preserves distinct names
+            shared_m = tmp_path / "shared_rel.json"
+            shared_m.write_text(
+                json.dumps({"entries": [{"path": "local_plug"}]}), encoding="utf-8"
+            )
+            dir_a = tmp_path / "dir_a"
+            dir_b = tmp_path / "dir_b"
+            (dir_a / "local_plug").mkdir(parents=True)
+            (dir_a / "local_plug" / "plugin.json").write_text("{}", encoding="utf-8")
+            (dir_b / "local_plug").mkdir(parents=True)
+            (dir_b / "local_plug" / "plugin.json").write_text("{}", encoding="utf-8")
+            try:
+                (dir_a / "plugins.json").symlink_to(shared_m)
+                (dir_b / "plugins.json").symlink_to(shared_m)
+                parent_m = tmp_path / "parent_symlinks.json"
+                parent_m.write_text(
+                    json.dumps(
+                        {
+                            "inherits": [
+                                {"path": str(dir_a / "plugins.json")},
+                                {"path": str(dir_b / "plugins.json")},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                sym_dirs = probe_environment._collect_json_manifest_dirs(
+                    parent_m,
+                    marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                )
+                self.assertEqual(
+                    {d.resolve() for d in sym_dirs},
+                    {
+                        (dir_a / "local_plug").resolve(),
+                        (dir_b / "local_plug").resolve(),
+                    },
+                )
+
+                # Distinct symlink names pointing to same target survive intermediate dedup for parent filter
+                real_p = tmp_path / "real_target_plug"
+                real_p.mkdir()
+                (real_p / "plugin.json").write_text("{}", encoding="utf-8")
+                alias_a = tmp_path / "alias_a"
+                alias_b = tmp_path / "alias_b"
+                alias_a.symlink_to(real_p)
+                alias_b.symlink_to(real_p)
+                leaf_m = tmp_path / "leaf_aliases.json"
+                leaf_m.write_text(
+                    json.dumps(
+                        {
+                            "entries": [
+                                {"path": str(alias_a)},
+                                {"path": str(alias_b)},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                mid_m = tmp_path / "mid_aliases.json"
+                mid_m.write_text(
+                    json.dumps({"inherits": [{"path": str(leaf_m)}]}),
+                    encoding="utf-8",
+                )
+                top_m = tmp_path / "top_aliases.json"
+                top_m.write_text(
+                    json.dumps(
+                        {
+                            "inherits": [
+                                {"path": str(mid_m), "include_only": ["alias_b"]}
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                filtered = probe_environment._collect_json_manifest_dirs(
+                    top_m,
+                    marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                )
+                self.assertEqual([d.name for d in filtered], ["alias_b"])
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

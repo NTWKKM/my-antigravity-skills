@@ -1167,6 +1167,26 @@ def discover_installed_customizations(
     skill_to_plugin = {}
     skill_paths = {}
     cli_to_plugin = {}
+    plugin_mcp_entries = []
+    seen_plugin_mcp = set()
+    global_mcp_entries = {}
+
+    def _register_skill_path(sdir, sname, overwrite=False):
+        raw_sdir = _normalize_skill_path(sdir)
+        if raw_sdir:
+            if overwrite:
+                skill_paths[raw_sdir] = sname
+            else:
+                skill_paths.setdefault(raw_sdir, sname)
+        try:
+            res_sdir = _normalize_skill_path(sdir.resolve())
+            if res_sdir:
+                if overwrite:
+                    skill_paths[res_sdir] = sname
+                else:
+                    skill_paths.setdefault(res_sdir, sname)
+        except OSError:
+            pass
 
     for pname, clis in KNOWN_PLUGIN_CLIS.items():
         for cli in clis:
@@ -1298,16 +1318,14 @@ def discover_installed_customizations(
             try:
                 mdata = json.loads(mf.read_text(encoding="utf-8", errors="ignore"))
                 for sname, scfg in (mdata.get("mcpServers") or {}).items():
-                    mcp_to_plugin[sname] = pname
-                    mcp_to_plugin[f"{pname}_{sname}"] = pname
-                    mcp_alias_to_server[f"{pname}_{sname}"] = sname
-                    if sname not in mcp_servers:
-                        mcp_servers[sname] = {
-                            "enabled": p_enabled
-                            and not (
-                                isinstance(scfg, dict) and bool(scfg.get("disabled"))
-                            )
-                        }
+                    key = (pname, sname)
+                    if key in seen_plugin_mcp:
+                        continue
+                    seen_plugin_mcp.add(key)
+                    enabled = p_enabled and not (
+                        isinstance(scfg, dict) and bool(scfg.get("disabled"))
+                    )
+                    plugin_mcp_entries.append((pname, sname, enabled))
             except Exception:
                 pass
 
@@ -1317,15 +1335,7 @@ def discover_installed_customizations(
             for smd in sorted(p_skills_dir.glob("*/SKILL.md")):
                 qname = f"{pname}:{smd.parent.name}"
                 skill_to_plugin[qname] = pname
-                raw_sdir = _normalize_skill_path(smd.parent)
-                if raw_sdir:
-                    skill_paths[raw_sdir] = qname
-                try:
-                    res_sdir = _normalize_skill_path(smd.parent.resolve())
-                    if res_sdir:
-                        skill_paths[res_sdir] = qname
-                except OSError:
-                    pass
+                _register_skill_path(smd.parent, qname, overwrite=True)
                 if qname not in skills:
                     skills[qname] = {"enabled": p_enabled}
 
@@ -1348,9 +1358,34 @@ def discover_installed_customizations(
                     if isinstance(scfg, dict)
                     else True
                 )
-                mcp_servers[sname] = {"enabled": enabled}
+                global_mcp_entries[sname] = enabled
         except Exception:
             pass
+
+    mcp_name_counts = defaultdict(int)
+    for _pname, sname, _enabled in plugin_mcp_entries:
+        mcp_name_counts[sname] += 1
+    for sname in global_mcp_entries:
+        mcp_name_counts[sname] += 1
+
+    for sname, enabled in global_mcp_entries.items():
+        mcp_servers[sname] = {"enabled": enabled}
+
+    for pname, sname, enabled in plugin_mcp_entries:
+        alias = f"{pname}_{sname}"
+        if mcp_name_counts[sname] == 1:
+            mcp_servers[sname] = {"enabled": enabled}
+            mcp_to_plugin[sname] = pname
+            mcp_to_plugin[alias] = pname
+            mcp_alias_to_server[alias] = sname
+        else:
+            canonical = alias if alias not in mcp_servers else f"{pname}:{sname}"
+            mcp_servers[canonical] = {"enabled": enabled}
+            mcp_to_plugin[canonical] = pname
+            mcp_to_plugin.setdefault(alias, pname)
+            mcp_alias_to_server.setdefault(alias, canonical)
+            if canonical != alias:
+                mcp_alias_to_server[canonical] = canonical
 
     skills_dir = cfg_dir / "skills"
     if skills_dir.exists() and skills_dir.is_dir():
@@ -1364,7 +1399,9 @@ def discover_installed_customizations(
         marker_relpaths=("SKILL.md",),
     ):
         if (manifest_skill_dir / "SKILL.md").exists():
-            skills[manifest_skill_dir.name] = {"enabled": True}
+            sname = manifest_skill_dir.name
+            skills[sname] = {"enabled": True}
+            _register_skill_path(manifest_skill_dir, sname)
 
     for ws_root in ws_roots:
         for dot in WORKSPACE_DOT_DIRS:
@@ -1378,7 +1415,9 @@ def discover_installed_customizations(
                 marker_relpaths=("SKILL.md",),
             ):
                 if (manifest_skill_dir / "SKILL.md").exists():
-                    skills[manifest_skill_dir.name] = {"enabled": True}
+                    sname = manifest_skill_dir.name
+                    skills[sname] = {"enabled": True}
+                    _register_skill_path(manifest_skill_dir, sname)
             ws_adir = ws_root / dot / "agents"
             if ws_adir.exists() and ws_adir.is_dir():
                 for af in sorted(ws_adir.glob("*.md")):
@@ -3868,10 +3907,31 @@ def run_audit(
 
     ide_workspaces = discover_ide_workspaces(ws_storage_dir)
     candidate_repos = discover_git_repositories(ide_workspaces, base_dir)
+    discovered_workspace_dirs = None
+    if config_dir is None:
+        combined_ws = []
+        seen_ws = set()
+        for raw_ws in list(candidate_repos.values()) + [
+            ws.get("display_path") for ws in ide_workspaces if isinstance(ws, dict)
+        ]:
+            if not raw_ws:
+                continue
+            ws_p = Path(raw_ws)
+            try:
+                if not ws_p.is_dir():
+                    continue
+                resolved_ws = str(ws_p.resolve())
+            except OSError:
+                continue
+            ws_key = norm_path(resolved_ws)
+            if ws_key not in seen_ws:
+                seen_ws.add(ws_key)
+                combined_ws.append(resolved_ws)
+        discovered_workspace_dirs = combined_ws
     installed_customizations = discover_installed_customizations(
         config_dir=config_dir,
         antigravity_dir=base_dir,
-        workspace_dirs=list(candidate_repos.values()) if config_dir is None else None,
+        workspace_dirs=discovered_workspace_dirs,
     )
 
     all_convs, total_candidates = parse_conversations(
@@ -3889,7 +3949,12 @@ def run_audit(
         compare_mode=compare_mode,
         include_subagents=include_subagents,
         cli_to_plugin=installed_customizations.get("cli_to_plugin"),
-        mcp_server_names=list(installed_customizations.get("mcp_servers", {}).keys()),
+        mcp_server_names=list(
+            dict.fromkeys(
+                list(installed_customizations.get("mcp_servers", {}).keys())
+                + list(installed_customizations.get("mcp_alias_to_server", {}).keys())
+            )
+        ),
         skill_paths=installed_customizations.get("skill_paths"),
     )
 
