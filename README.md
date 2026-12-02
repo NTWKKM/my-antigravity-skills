@@ -116,7 +116,7 @@ python3 ./skills/improve-agent-efficiency/scripts/audit_trajectories.py ./scratc
 python3 ./skills/improve-agent-efficiency/scripts/audit_trajectories.py ./scratch --inventory-only
 
 # 3. Deep diagnostic probe & trajectory audit
-python3 ./skills/improve-agent-efficiency/scripts/probe_environment.py ./scratch
+python3 ./skills/improve-agent-efficiency/scripts/probe_environment.py ./scratch --workspace .
 python3 ./skills/improve-agent-efficiency/scripts/audit_trajectories.py ./scratch --limit 50 --exclude temp-repo
 
 # 4. Repository safety check & unit test suite

@@ -373,15 +373,22 @@ NATIVE_PLUGIN_MANIFEST_RELPATHS = (
     ".gemini-plugin/plugin.json",
 )
 HOOK_OVERWRITE_NOTICE_RE = re.compile(
-    r"(?:a\s+)?pre-tool\s+hook\s+(?:rewrote|changed\s+the\s+arguments)[^\n]*",
+    r"^\s*(?:note:\s*)?(?:a\s+)?pre-tool\s+hook\s+(?:rewrote|changed\s+the\s+arguments)[^\n]*",
     re.IGNORECASE,
 )
 
+PLUGIN_BUNDLED_SKILL_READ_RE = re.compile(
+    r"/plugins/([A-Za-z0-9][A-Za-z0-9._-]*)/skills/([A-Za-z0-9][A-Za-z0-9._-]*)/SKILL\.md$",
+    re.IGNORECASE,
+)
 PLUGIN_SKILL_READ_RE = re.compile(
     r"/plugins/([A-Za-z0-9][A-Za-z0-9._-]*)/(?:.+/)?SKILL\.md$", re.IGNORECASE
 )
 STANDALONE_SKILL_READ_RE = re.compile(
     r"/skills/([A-Za-z0-9][A-Za-z0-9._-]*)/SKILL\.md$", re.IGNORECASE
+)
+PLUGIN_SKILL_SCRIPT_PATH_RE = re.compile(
+    r"(?:^|[\s\"'/\\])plugins/([A-Za-z0-9][A-Za-z0-9._-]*)/skills/([A-Za-z0-9][A-Za-z0-9._-]*)/"
 )
 SKILL_SCRIPT_PATH_RE = re.compile(
     r"(?:^|[\s\"'/\\])skills/([A-Za-z0-9][A-Za-z0-9._-]*)/"
@@ -426,6 +433,64 @@ def extract_hook_denial_guard(text_or_step, status=None):
     return first_line[:64].strip() or "Unknown Guard"
 
 
+def _match_tool_result(tc, tc_idx, tc_list, tool_result_steps):
+    """Match a tool_call to its corresponding tool_result step by tool_call_id first, else position when IDs do not conflict."""
+    tc_call_id = tc.get("id") or tc.get("tool_call_id")
+    if tc_call_id is not None:
+        for r_idx, r_step in enumerate(tool_result_steps):
+            r_call_id = r_step.get("tool_call_id") or r_step.get("id")
+            if r_call_id == tc_call_id:
+                return r_idx, r_step
+    if tc_idx < len(tool_result_steps):
+        other_call_ids = {
+            other_id
+            for other_idx, other_tc in enumerate(tc_list)
+            if other_idx != tc_idx
+            for other_id in (other_tc.get("id") or other_tc.get("tool_call_id"),)
+            if other_id is not None
+        }
+        pos_step = tool_result_steps[tc_idx]
+        pos_call_id = pos_step.get("tool_call_id") or pos_step.get("id")
+        if not (
+            pos_call_id is not None
+            and (
+                (tc_call_id is not None and pos_call_id != tc_call_id)
+                or pos_call_id in other_call_ids
+            )
+        ):
+            return tc_idx, pos_step
+    return None, None
+
+
+def _match_tool_call_for_result(r_step, r_idx, tc_list, tool_result_steps):
+    """Match a tool_result step to its originating tool_call by tool_call_id first, else position when IDs do not conflict."""
+    r_call_id = r_step.get("tool_call_id") or r_step.get("id")
+    if r_call_id is not None:
+        for tc in tc_list:
+            tc_call_id = tc.get("id") or tc.get("tool_call_id")
+            if tc_call_id == r_call_id:
+                return tc
+    if r_idx < len(tc_list):
+        other_result_ids = {
+            other_id
+            for other_idx, other_res in enumerate(tool_result_steps)
+            if other_idx != r_idx
+            for other_id in (other_res.get("tool_call_id") or other_res.get("id"),)
+            if other_id is not None
+        }
+        pos_tc = tc_list[r_idx]
+        pos_tc_id = pos_tc.get("id") or pos_tc.get("tool_call_id")
+        if not (
+            pos_tc_id is not None
+            and (
+                (r_call_id is not None and pos_tc_id != r_call_id)
+                or pos_tc_id in other_result_ids
+            )
+        ):
+            return pos_tc
+    return None
+
+
 def extract_hook_overwrite_notice(text_or_step):
     """Return matched notice header string if a PreToolUse hook rewrote tool arguments, else None."""
     text = (
@@ -436,7 +501,9 @@ def extract_hook_overwrite_notice(text_or_step):
     if not text or not isinstance(text, str):
         return None
     head = text[:400]
-    m = HOOK_OVERWRITE_NOTICE_RE.search(head)
+    if CMD_EXECUTION_HEADER_RE.search(head):
+        return None
+    m = HOOK_OVERWRITE_NOTICE_RE.match(head)
     return m.group(0).strip() if m else None
 
 
@@ -730,27 +797,53 @@ def extract_command_script_targets(cmd_str):
                     cand_path = tokens[j].replace("\\", "/")
 
             if cand_path:
-                m_sp = SKILL_SCRIPT_PATH_RE.search(cand_path)
-                if m_sp:
-                    targets.append(("skills", m_sp.group(1)))
+                m_psp = PLUGIN_SKILL_SCRIPT_PATH_RE.search(cand_path)
+                if m_psp:
+                    targets.append(("skills", f"{m_psp.group(1)}:{m_psp.group(2)}"))
                 else:
                     m_pp = PLUGIN_SCRIPT_PATH_RE.search(cand_path)
                     if m_pp:
                         targets.append(("plugins", m_pp.group(1)))
+                    else:
+                        m_sp = SKILL_SCRIPT_PATH_RE.search(cand_path)
+                        if m_sp:
+                            targets.append(("skills", m_sp.group(1)))
             break
     return targets
+
+
+def _glob_match(text, pattern):
+    """Bounded-time iterative glob matcher supporting '*' and '?' without regex backtracking."""
+    ti = pi = 0
+    star_pi = -1
+    star_ti = 0
+    t_len = len(text)
+    p_len = len(pattern)
+    while ti < t_len:
+        if pi < p_len and (pattern[pi] == "?" or pattern[pi] == text[ti]):
+            ti += 1
+            pi += 1
+        elif pi < p_len and pattern[pi] == "*":
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        else:
+            return False
+    while pi < p_len and pattern[pi] == "*":
+        pi += 1
+    return pi == p_len
 
 
 def _matches_any_pattern(name, patterns):
     for pat in patterns or ():
         if not isinstance(pat, str) or not pat:
             continue
-        try:
-            if re.fullmatch(pat, name):
-                return True
-        except re.error:
-            if pat == name:
-                return True
+        if _glob_match(name, pat):
+            return True
     return False
 
 
@@ -774,8 +867,18 @@ def _resolve_manifest_path(raw_path, manifest_file, fallback_root=None):
     return Path(fallback_root) / p_obj
 
 
+def _has_customization_marker(target_dir, marker_relpaths):
+    if not marker_relpaths:
+        return False
+    return any((target_dir / rel).is_file() for rel in marker_relpaths)
+
+
 def _collect_json_manifest_dirs(
-    manifest_file, fallback_root=None, _visited=None, _depth=0
+    manifest_file,
+    fallback_root=None,
+    marker_relpaths=None,
+    _visited=None,
+    _depth=0,
 ):
     """Resolve child customization directories declared in skills.json or plugins.json."""
     if _depth > 8 or not manifest_file.exists() or not manifest_file.is_file():
@@ -808,7 +911,11 @@ def _collect_json_manifest_dirs(
         inc_only = inh.get("include_only")
         exc_list = inh.get("exclude")
         for child_dir in _collect_json_manifest_dirs(
-            inh_path, fallback_root=fallback_root, _visited=visited, _depth=_depth + 1
+            inh_path,
+            fallback_root=fallback_root,
+            marker_relpaths=marker_relpaths,
+            _visited=visited,
+            _depth=_depth + 1,
         ):
             cname = child_dir.name
             if inc_only and not _matches_any_pattern(cname, inc_only):
@@ -828,21 +935,88 @@ def _collect_json_manifest_dirs(
             continue
         inc_only = ent.get("include_only")
         exc_list = ent.get("exclude")
-        try:
-            sub_entries = sorted(ent_dir.iterdir())
-        except OSError:
+        if _has_customization_marker(ent_dir, marker_relpaths):
+            ename = ent_dir.name
+            if inc_only and not _matches_any_pattern(ename, inc_only):
+                continue
+            if exc_list and _matches_any_pattern(ename, exc_list):
+                continue
+            if top_exclude and _matches_any_pattern(ename, top_exclude):
+                continue
+            discovered.append(ent_dir)
             continue
-        for child_dir in sub_entries:
-            if not child_dir.is_dir():
-                continue
-            cname = child_dir.name
-            if inc_only and not _matches_any_pattern(cname, inc_only):
-                continue
-            if exc_list and _matches_any_pattern(cname, exc_list):
-                continue
-            if top_exclude and _matches_any_pattern(cname, top_exclude):
-                continue
-            discovered.append(child_dir)
+
+        seen_ent = set()
+        nested_inc = [
+            p
+            for p in (inc_only or ())
+            if isinstance(p, str) and ("/" in p or "\\" in p)
+        ]
+        flat_inc = [
+            p
+            for p in (inc_only or ())
+            if isinstance(p, str) and "/" not in p and "\\" not in p
+        ]
+
+        if not inc_only or flat_inc:
+            try:
+                sub_entries = sorted(ent_dir.iterdir())
+            except OSError:
+                sub_entries = []
+            for child_dir in sub_entries:
+                if not child_dir.is_dir():
+                    continue
+                cname = child_dir.name
+                if inc_only and not _matches_any_pattern(cname, flat_inc):
+                    continue
+                if exc_list and _matches_any_pattern(cname, exc_list):
+                    continue
+                if top_exclude and _matches_any_pattern(cname, top_exclude):
+                    continue
+                try:
+                    rc = str(child_dir.resolve())
+                except OSError:
+                    rc = str(child_dir)
+                if rc not in seen_ent:
+                    seen_ent.add(rc)
+                    discovered.append(child_dir)
+
+        if nested_inc:
+            try:
+                ent_resolved = ent_dir.resolve()
+            except OSError:
+                ent_resolved = ent_dir
+            for rel_pat in nested_inc:
+                rel_norm = rel_pat.replace("\\", "/").strip("/")
+                if not rel_norm:
+                    continue
+                cand_dir = ent_dir / rel_norm
+                try:
+                    cand_resolved = cand_dir.resolve()
+                    cand_resolved.relative_to(ent_resolved)
+                except (OSError, ValueError):
+                    continue
+                if not cand_dir.is_dir():
+                    continue
+                if marker_relpaths and not _has_customization_marker(
+                    cand_dir, marker_relpaths
+                ):
+                    continue
+                cname = cand_dir.name
+                if exc_list and (
+                    _matches_any_pattern(rel_norm, exc_list)
+                    or _matches_any_pattern(cname, exc_list)
+                ):
+                    continue
+                if top_exclude and (
+                    _matches_any_pattern(rel_norm, top_exclude)
+                    or _matches_any_pattern(cname, top_exclude)
+                ):
+                    continue
+                rc = str(cand_resolved)
+                if rc not in seen_ent:
+                    seen_ent.add(rc)
+                    discovered.append(cand_dir)
 
     return discovered
 
@@ -900,7 +1074,11 @@ def discover_installed_customizations(
             pass
 
     candidate_plugin_dirs.extend(
-        _collect_json_manifest_dirs(cfg_dir / "plugins.json", fallback_root=cfg_dir)
+        _collect_json_manifest_dirs(
+            cfg_dir / "plugins.json",
+            fallback_root=cfg_dir,
+            marker_relpaths=NATIVE_PLUGIN_MANIFEST_RELPATHS,
+        )
     )
     for ws_root in ws_roots:
         for dot in WORKSPACE_DOT_DIRS:
@@ -914,7 +1092,9 @@ def discover_installed_customizations(
                     pass
             candidate_plugin_dirs.extend(
                 _collect_json_manifest_dirs(
-                    ws_root / dot / "plugins.json", fallback_root=ws_root
+                    ws_root / dot / "plugins.json",
+                    fallback_root=ws_root,
+                    marker_relpaths=NATIVE_PLUGIN_MANIFEST_RELPATHS,
                 )
             )
 
@@ -1001,14 +1181,14 @@ def discover_installed_customizations(
             except Exception:
                 pass
 
-        # Discover plugin-bundled skills
+        # Discover plugin-bundled skills using plugin-qualified names (p:foo) to avoid colliding with standalone skills
         p_skills_dir = pdir / "skills"
         if p_skills_dir.exists() and p_skills_dir.is_dir():
             for smd in sorted(p_skills_dir.glob("*/SKILL.md")):
-                sname = smd.parent.name
-                skill_to_plugin.setdefault(sname, pname)
-                if sname not in skills:
-                    skills[sname] = {"enabled": p_enabled}
+                qname = f"{pname}:{smd.parent.name}"
+                skill_to_plugin[qname] = pname
+                if qname not in skills:
+                    skills[qname] = {"enabled": p_enabled}
 
         # Discover plugin-bundled agents
         p_agents_dir = pdir / "agents"
@@ -1040,7 +1220,9 @@ def discover_installed_customizations(
             skills[sname] = {"enabled": True}
 
     for manifest_skill_dir in _collect_json_manifest_dirs(
-        cfg_dir / "skills.json", fallback_root=cfg_dir
+        cfg_dir / "skills.json",
+        fallback_root=cfg_dir,
+        marker_relpaths=("SKILL.md",),
     ):
         if (manifest_skill_dir / "SKILL.md").exists():
             skills[manifest_skill_dir.name] = {"enabled": True}
@@ -1052,7 +1234,9 @@ def discover_installed_customizations(
                 for smd in sorted(ws_sdir.glob("*/SKILL.md")):
                     skills[smd.parent.name] = {"enabled": True}
             for manifest_skill_dir in _collect_json_manifest_dirs(
-                ws_root / dot / "skills.json", fallback_root=ws_root
+                ws_root / dot / "skills.json",
+                fallback_root=ws_root,
+                marker_relpaths=("SKILL.md",),
             ):
                 if (manifest_skill_dir / "SKILL.md").exists():
                     skills[manifest_skill_dir.name] = {"enabled": True}
@@ -1159,8 +1343,11 @@ def aggregate_customization_usage(conv_list, installed=None):
                     _bump("plugins", parent_plug, "mcp", cid)
             elif ev_cat == "agents" and ev_name in agent_to_plugin:
                 _bump("plugins", agent_to_plugin[ev_name], "agent", cid)
-            elif ev_cat == "skills" and ev_name in skill_to_plugin:
-                _bump("plugins", skill_to_plugin[ev_name], ev_chan, cid)
+            elif ev_cat == "skills":
+                if ev_name in skill_to_plugin:
+                    _bump("plugins", skill_to_plugin[ev_name], ev_chan, cid)
+                elif ":" in ev_name:
+                    _bump("plugins", ev_name.split(":", 1)[0], ev_chan, cid)
 
     out = {}
     for cat in categories:
@@ -1942,37 +2129,9 @@ def parse_conversations(
                     s_line = args.get("StartLine")
                     e_line = args.get("EndLine")
                     byte_offset = args.get("ByteOffset")
-                    tc_call_id = tc.get("id") or tc.get("tool_call_id")
-                    other_call_ids = {
-                        other_id
-                        for other_idx, other_tc in enumerate(tc_list)
-                        if other_idx != tc_idx
-                        for other_id in (
-                            other_tc.get("id") or other_tc.get("tool_call_id"),
-                        )
-                        if other_id is not None
-                    }
-                    matched_read_idx = None
-                    matched_read_step = None
-                    if tc_call_id is not None:
-                        for r_idx, r_step in enumerate(tool_result_steps):
-                            r_call_id = r_step.get("tool_call_id") or r_step.get("id")
-                            if r_call_id == tc_call_id:
-                                matched_read_idx = r_idx
-                                matched_read_step = r_step
-                                break
-                    if matched_read_step is None and tc_idx < len(tool_result_steps):
-                        pos_step = tool_result_steps[tc_idx]
-                        pos_call_id = pos_step.get("tool_call_id") or pos_step.get("id")
-                        if not (
-                            pos_call_id is not None
-                            and (
-                                (tc_call_id is not None and pos_call_id != tc_call_id)
-                                or pos_call_id in other_call_ids
-                            )
-                        ):
-                            matched_read_idx = tc_idx
-                            matched_read_step = pos_step
+                    matched_read_idx, matched_read_step = _match_tool_result(
+                        tc, tc_idx, tc_list, tool_result_steps
+                    )
 
                     if matched_read_step is not None:
                         read_denial_g = extract_hook_denial_guard(matched_read_step)
@@ -2022,17 +2181,27 @@ def parse_conversations(
                         or args.get("TargetFile")
                     )
                     t_file_posix = t_file.replace("\\", "/")
-                    m_pskill = PLUGIN_SKILL_READ_RE.search(t_file_posix)
-                    if m_pskill:
+                    m_pbskill = PLUGIN_BUNDLED_SKILL_READ_RE.search(t_file_posix)
+                    if m_pbskill:
                         customization_events.append(
-                            ("plugins", m_pskill.group(1), "skill_read")
+                            (
+                                "skills",
+                                f"{m_pbskill.group(1)}:{m_pbskill.group(2)}",
+                                "skill_read",
+                            )
                         )
                     else:
-                        m_sskill = STANDALONE_SKILL_READ_RE.search(t_file_posix)
-                        if m_sskill:
+                        m_pskill = PLUGIN_SKILL_READ_RE.search(t_file_posix)
+                        if m_pskill:
                             customization_events.append(
-                                ("skills", m_sskill.group(1), "skill_read")
+                                ("plugins", m_pskill.group(1), "skill_read")
                             )
+                        else:
+                            m_sskill = STANDALONE_SKILL_READ_RE.search(t_file_posix)
+                            if m_sskill:
+                                customization_events.append(
+                                    ("skills", m_sskill.group(1), "skill_read")
+                                )
 
                     if is_bounded:
                         file_views_bounded += 1
@@ -2051,6 +2220,19 @@ def parse_conversations(
                         file_views_unbounded_chars += v_len
 
                 elif tname in MCP_ATTRIBUTION_TOOLS:
+                    m_res_idx, m_res_step = _match_tool_result(
+                        tc, tc_idx, tc_list, tool_result_steps
+                    )
+                    if m_res_step is not None:
+                        denial_g = extract_hook_denial_guard(m_res_step)
+                        if denial_g is not None:
+                            if (
+                                m_res_idx is not None
+                                and m_res_idx not in counted_denial_step_ids
+                            ):
+                                counted_denial_step_ids.add(m_res_idx)
+                                hook_denials_by_guard[denial_g] += 1
+                            continue
                     sname = clean_str(
                         args.get("ServerName")
                         or args.get("server_name")
@@ -2060,6 +2242,19 @@ def parse_conversations(
                         customization_events.append(("mcp_servers", sname, "mcp"))
 
                 elif isinstance(tname, str) and tname.startswith("mcp_"):
+                    m_res_idx, m_res_step = _match_tool_result(
+                        tc, tc_idx, tc_list, tool_result_steps
+                    )
+                    if m_res_step is not None:
+                        denial_g = extract_hook_denial_guard(m_res_step)
+                        if denial_g is not None:
+                            if (
+                                m_res_idx is not None
+                                and m_res_idx not in counted_denial_step_ids
+                            ):
+                                counted_denial_step_ids.add(m_res_idx)
+                                hook_denials_by_guard[denial_g] += 1
+                            continue
                     rem = tname[4:]
                     for sname in sorted_mcp_servers:
                         if rem.startswith(sname + "_") and len(rem) > len(sname) + 1:
@@ -2067,6 +2262,19 @@ def parse_conversations(
                             break
 
                 elif tname == "invoke_subagent":
+                    m_res_idx, m_res_step = _match_tool_result(
+                        tc, tc_idx, tc_list, tool_result_steps
+                    )
+                    if m_res_step is not None:
+                        denial_g = extract_hook_denial_guard(m_res_step)
+                        if denial_g is not None:
+                            if (
+                                m_res_idx is not None
+                                and m_res_idx not in counted_denial_step_ids
+                            ):
+                                counted_denial_step_ids.add(m_res_idx)
+                                hook_denials_by_guard[denial_g] += 1
+                            continue
                     subagent_invocations += 1
                     aname = clean_str(
                         args.get("TypeName")
@@ -2087,9 +2295,35 @@ def parse_conversations(
                         customization_events.append(("agents", aname, "agent"))
 
                 elif tname == "run_workflow":
+                    m_res_idx, m_res_step = _match_tool_result(
+                        tc, tc_idx, tc_list, tool_result_steps
+                    )
+                    if m_res_step is not None:
+                        denial_g = extract_hook_denial_guard(m_res_step)
+                        if denial_g is not None:
+                            if (
+                                m_res_idx is not None
+                                and m_res_idx not in counted_denial_step_ids
+                            ):
+                                counted_denial_step_ids.add(m_res_idx)
+                                hook_denials_by_guard[denial_g] += 1
+                            continue
                     workflow_runs += 1
 
                 elif tname == "swarm":
+                    m_res_idx, m_res_step = _match_tool_result(
+                        tc, tc_idx, tc_list, tool_result_steps
+                    )
+                    if m_res_step is not None:
+                        denial_g = extract_hook_denial_guard(m_res_step)
+                        if denial_g is not None:
+                            if (
+                                m_res_idx is not None
+                                and m_res_idx not in counted_denial_step_ids
+                            ):
+                                counted_denial_step_ids.add(m_res_idx)
+                                hook_denials_by_guard[denial_g] += 1
+                            continue
                     swarm_calls += 1
 
                 elif tname == "run_command":
@@ -2274,10 +2508,13 @@ def parse_conversations(
                     ow_n = extract_hook_overwrite_notice(r_step)
                     if ow_n is not None:
                         counted_overwrite_step_ids.add(r_idx)
+                        matched_tc = _match_tool_call_for_result(
+                            r_step, r_idx, tc_list, tool_result_steps
+                        )
                         ow_tool = (
-                            tc_list[r_idx].get("name")
-                            if r_idx < len(tc_list)
-                            else "other"
+                            matched_tc.get("name")
+                            if isinstance(matched_tc, dict)
+                            else None
                         ) or "other"
                         hook_overwrites_by_tool[ow_tool] += 1
 

@@ -144,6 +144,6 @@ Consult [`references/remediation_patterns.md`](references/remediation_patterns.m
 
 Verify every applied change before finishing the turn:
 1. **Host Binaries:** Run `<binary> --version` and confirm exit code `0`.
-2. **Rule Budgets & Hooks:** Re-run `probe_environment.py "<ScratchDir>"` to confirm `discrepancies` is empty and all rule files are `< 24,000` bytes.
+2. **Rule Budgets & Hooks:** Re-run `probe_environment.py "<ScratchDir>" --workspace "<active_workspace>"` to confirm `discrepancies` is empty and all rule files are `< 24,000` bytes.
 3. **Workspace Commands:** Execute the target repository's test/lint commands to confirm zero regression.
 4. **Report:** Present the comparative metrics, root-cause incident trace, and verified remediations to the user.

@@ -204,42 +204,337 @@ def _extract_frontmatter_info(text):
     return True, scalars, tools_list
 
 
-def _expand_rule_includes(text, rule_file, search_roots, _visited=None, _depth=0):
-    """Expand @[label](path) includes up to 5 levels deep for accurate 24,000-byte cap checks."""
-    if _depth >= 5 or not text or "@[" not in text:
+RULE_INCLUDE_RE = re.compile(r"(?<!!)\@\[[^\]]*\]\(([^)]+)\)")
+
+
+def _truncate_utf8_to_bytes(text, max_bytes):
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
         return text
-    visited = set(_visited or ())
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _expand_rule_includes_impl(
+    text, rule_file, search_roots, visited, depth, max_bytes, state
+):
+    if state["exceeded"] or not text:
+        return ""
+
+    def _append_chunk(parts, chunk):
+        if not chunk or state["exceeded"]:
+            return
+        chunk_bytes = len(chunk.encode("utf-8"))
+        if max_bytes is not None and state["bytes"] + chunk_bytes > max_bytes:
+            remaining = max(0, max_bytes - state["bytes"])
+            if remaining > 0:
+                parts.append(_truncate_utf8_to_bytes(chunk, remaining))
+            state["bytes"] = max_bytes + 1
+            state["exceeded"] = True
+            return
+        parts.append(chunk)
+        state["bytes"] += chunk_bytes
+
+    if depth >= 5 or "@[" not in text:
+        parts = []
+        _append_chunk(parts, text)
+        return "".join(parts)
+
+    next_base_visited = set(visited or ())
     try:
-        visited.add(str(rule_file.resolve()))
+        next_base_visited.add(str(rule_file.resolve()))
     except OSError:
         pass
 
-    pattern = re.compile(r"(?<!!)\@\[[^\]]*\]\(([^)]+)\)")
+    parts = []
+    pos = 0
+    for match in RULE_INCLUDE_RE.finditer(text):
+        _append_chunk(parts, text[pos : match.start()])
+        pos = match.end()
+        if state["exceeded"]:
+            break
 
-    def _repl(match):
         rel_raw = (match.group(1) or "").strip().strip("\"'")
         if not rel_raw or "://" in rel_raw or rel_raw.startswith("#"):
-            return match.group(0)
+            _append_chunk(parts, match.group(0))
+            continue
+
         candidates = [rule_file.parent / rel_raw] + [
             root / rel_raw for root in search_roots if root is not None
         ]
+        matched_cand = False
         for cand in candidates:
             try:
                 if cand.exists() and cand.is_file():
                     resolved = str(cand.resolve())
-                    if resolved in visited:
-                        return match.group(0)
-                    inc_text = cand.read_text(encoding="utf-8", errors="ignore")
-                    next_visited = set(visited)
+                    if resolved in next_base_visited:
+                        _append_chunk(parts, match.group(0))
+                        matched_cand = True
+                        break
+                    if max_bytes is not None:
+                        remaining = max(0, max_bytes - state["bytes"])
+                        with cand.open("r", encoding="utf-8", errors="ignore") as f:
+                            inc_text = f.read(remaining + 1)
+                        if len(inc_text.encode("utf-8")) > remaining:
+                            _append_chunk(parts, inc_text)
+                            matched_cand = True
+                            break
+                    else:
+                        inc_text = cand.read_text(encoding="utf-8", errors="ignore")
+                    next_visited = set(next_base_visited)
                     next_visited.add(resolved)
-                    return _expand_rule_includes(
-                        inc_text, cand, search_roots, next_visited, _depth + 1
+                    expanded = _expand_rule_includes_impl(
+                        inc_text,
+                        cand,
+                        search_roots,
+                        next_visited,
+                        depth + 1,
+                        max_bytes,
+                        state,
                     )
+                    if expanded:
+                        parts.append(expanded)
+                    matched_cand = True
+                    break
             except OSError:
                 continue
-        return match.group(0)
+        if not matched_cand:
+            _append_chunk(parts, match.group(0))
+        if state["exceeded"]:
+            break
 
-    return pattern.sub(_repl, text)
+    if not state["exceeded"] and pos < len(text):
+        _append_chunk(parts, text[pos:])
+    return "".join(parts)
+
+
+def _expand_rule_includes(
+    text,
+    rule_file,
+    search_roots,
+    _visited=None,
+    _depth=0,
+    max_bytes=None,
+    return_over_cap=False,
+):
+    """Expand @[label](path) includes up to 5 levels deep with optional byte cap."""
+    state = {"bytes": 0, "exceeded": False}
+    expanded = _expand_rule_includes_impl(
+        text, rule_file, search_roots, _visited, _depth, max_bytes, state
+    )
+    if return_over_cap:
+        return expanded, state["exceeded"]
+    return expanded
+
+
+def _glob_match(text, pattern):
+    """Bounded-time iterative glob matcher supporting '*' and '?' without regex backtracking."""
+    ti = pi = 0
+    star_pi = -1
+    star_ti = 0
+    t_len = len(text)
+    p_len = len(pattern)
+    while ti < t_len:
+        if pi < p_len and (pattern[pi] == "?" or pattern[pi] == text[ti]):
+            ti += 1
+            pi += 1
+        elif pi < p_len and pattern[pi] == "*":
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        else:
+            return False
+    while pi < p_len and pattern[pi] == "*":
+        pi += 1
+    return pi == p_len
+
+
+def _matches_any_pattern(name, patterns):
+    for pat in patterns or ():
+        if not isinstance(pat, str) or not pat:
+            continue
+        if _glob_match(name, pat):
+            return True
+    return False
+
+
+def _resolve_manifest_path(raw_path, manifest_file, fallback_root=None):
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    p_str = raw_path.strip()
+    if p_str.startswith("~/") or p_str == "~":
+        return Path(os.path.expanduser(p_str))
+    p_obj = Path(p_str)
+    if p_obj.is_absolute():
+        return p_obj
+    base_parent = manifest_file.parent
+    if base_parent.name in WORKSPACE_DOT_DIRS:
+        cand = base_parent.parent / p_obj
+        if cand.exists():
+            return cand
+    cand_direct = base_parent / p_obj
+    if cand_direct.exists() or fallback_root is None:
+        return cand_direct
+    return Path(fallback_root) / p_obj
+
+
+def _has_customization_marker(target_dir, marker_relpaths):
+    if not marker_relpaths:
+        return False
+    return any((target_dir / rel).is_file() for rel in marker_relpaths)
+
+
+def _collect_json_manifest_dirs(
+    manifest_file,
+    fallback_root=None,
+    marker_relpaths=None,
+    _visited=None,
+    _depth=0,
+):
+    """Resolve customization directories declared in plugins.json (entries/inherits/include_only/exclude)."""
+    if _depth > 8 or not manifest_file.exists() or not manifest_file.is_file():
+        return []
+    visited = set(_visited or ())
+    try:
+        resolved_mf = str(manifest_file.resolve())
+    except OSError:
+        resolved_mf = str(manifest_file)
+    if resolved_mf in visited:
+        return []
+    visited.add(resolved_mf)
+
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+
+    discovered = []
+    for inh in data.get("inherits") or []:
+        if not isinstance(inh, dict):
+            continue
+        inh_path = _resolve_manifest_path(
+            inh.get("path"), manifest_file, fallback_root=fallback_root
+        )
+        if inh_path is None:
+            continue
+        inc_only = inh.get("include_only")
+        exc_list = inh.get("exclude")
+        for child_dir in _collect_json_manifest_dirs(
+            inh_path,
+            fallback_root=fallback_root,
+            marker_relpaths=marker_relpaths,
+            _visited=visited,
+            _depth=_depth + 1,
+        ):
+            cname = child_dir.name
+            if inc_only and not _matches_any_pattern(cname, inc_only):
+                continue
+            if exc_list and _matches_any_pattern(cname, exc_list):
+                continue
+            discovered.append(child_dir)
+
+    top_exclude = data.get("exclude")
+    for ent in data.get("entries") or []:
+        if not isinstance(ent, dict):
+            continue
+        ent_dir = _resolve_manifest_path(
+            ent.get("path"), manifest_file, fallback_root=fallback_root
+        )
+        if ent_dir is None or not ent_dir.exists() or not ent_dir.is_dir():
+            continue
+        inc_only = ent.get("include_only")
+        exc_list = ent.get("exclude")
+        if _has_customization_marker(ent_dir, marker_relpaths):
+            ename = ent_dir.name
+            if inc_only and not _matches_any_pattern(ename, inc_only):
+                continue
+            if exc_list and _matches_any_pattern(ename, exc_list):
+                continue
+            if top_exclude and _matches_any_pattern(ename, top_exclude):
+                continue
+            discovered.append(ent_dir)
+            continue
+
+        seen_ent = set()
+        nested_inc = [
+            p
+            for p in (inc_only or ())
+            if isinstance(p, str) and ("/" in p or "\\" in p)
+        ]
+        flat_inc = [
+            p
+            for p in (inc_only or ())
+            if isinstance(p, str) and "/" not in p and "\\" not in p
+        ]
+
+        if not inc_only or flat_inc:
+            try:
+                sub_entries = sorted(ent_dir.iterdir())
+            except OSError:
+                sub_entries = []
+            for child_dir in sub_entries:
+                if not child_dir.is_dir():
+                    continue
+                cname = child_dir.name
+                if inc_only and not _matches_any_pattern(cname, flat_inc):
+                    continue
+                if exc_list and _matches_any_pattern(cname, exc_list):
+                    continue
+                if top_exclude and _matches_any_pattern(cname, top_exclude):
+                    continue
+                try:
+                    rc = str(child_dir.resolve())
+                except OSError:
+                    rc = str(child_dir)
+                if rc not in seen_ent:
+                    seen_ent.add(rc)
+                    discovered.append(child_dir)
+
+        if nested_inc:
+            try:
+                ent_resolved = ent_dir.resolve()
+            except OSError:
+                ent_resolved = ent_dir
+            for rel_pat in nested_inc:
+                rel_norm = rel_pat.replace("\\", "/").strip("/")
+                if not rel_norm:
+                    continue
+                cand_dir = ent_dir / rel_norm
+                try:
+                    cand_resolved = cand_dir.resolve()
+                    cand_resolved.relative_to(ent_resolved)
+                except (OSError, ValueError):
+                    continue
+                if not cand_dir.is_dir():
+                    continue
+                if marker_relpaths and not _has_customization_marker(
+                    cand_dir, marker_relpaths
+                ):
+                    continue
+                cname = cand_dir.name
+                if exc_list and (
+                    _matches_any_pattern(rel_norm, exc_list)
+                    or _matches_any_pattern(cname, exc_list)
+                ):
+                    continue
+                if top_exclude and (
+                    _matches_any_pattern(rel_norm, top_exclude)
+                    or _matches_any_pattern(cname, top_exclude)
+                ):
+                    continue
+                rc = str(cand_resolved)
+                if rc not in seen_ent:
+                    seen_ent.add(rc)
+                    discovered.append(cand_dir)
+
+    return discovered
 
 
 def _read_native_plugin_manifest(plugin_dir):
@@ -273,14 +568,13 @@ def _discover_plugins_and_discrepancies(config_root, workspace_roots, discrepanc
         except Exception:
             pass
 
-    plugin_Parent_dirs = [config_root / "plugins"]
+    candidate_plugin_dirs = []
+    plugin_parent_dirs = [config_root / "plugins"]
     for ws_dir in workspace_roots:
         for dot in WORKSPACE_DOT_DIRS:
-            plugin_Parent_dirs.append(ws_dir / dot / "plugins")
+            plugin_parent_dirs.append(ws_dir / dot / "plugins")
 
-    enabled_plugin_dirs = []
-    seen_pdirs = set()
-    for p_parent in plugin_Parent_dirs:
+    for p_parent in plugin_parent_dirs:
         if not p_parent.exists() or not p_parent.is_dir():
             continue
         try:
@@ -288,39 +582,63 @@ def _discover_plugins_and_discrepancies(config_root, workspace_roots, discrepanc
         except OSError:
             continue
         for pdir in entries:
-            if not pdir.is_dir():
-                continue
-            try:
-                resolved_pdir = str(pdir.resolve())
-            except OSError:
-                resolved_pdir = str(pdir)
-            if resolved_pdir in seen_pdirs:
-                continue
-            seen_pdirs.add(resolved_pdir)
+            if pdir.is_dir():
+                candidate_plugin_dirs.append(pdir)
 
-            pname = pdir.name
-            is_native, pj_data = _read_native_plugin_manifest(pdir)
-            if pname in config_overrides:
-                is_enabled = config_overrides[pname]
-            else:
-                is_enabled = not bool(pj_data.get("disabled", False))
-
-            if (
-                is_native
-                and (pdir / "hooks" / "hooks.json").exists()
-                and not (pdir / "hooks.json").exists()
-            ):
-                discrepancies.append(
-                    {
-                        "type": "native_plugin_misplaced_hooks_json",
-                        "file": str(pdir / "hooks" / "hooks.json"),
-                        "finding": f"Native plugin '{pname}' places hooks.json inside hooks/hooks.json; Antigravity 2.0 only loads <plugin_dir>/hooks.json for native plugins.",
-                        "remediation": f"Move hooks/hooks.json to {pdir / 'hooks.json'}.",
-                    }
+    candidate_plugin_dirs.extend(
+        _collect_json_manifest_dirs(
+            config_root / "plugins.json",
+            fallback_root=config_root,
+            marker_relpaths=NATIVE_PLUGIN_MANIFEST_RELPATHS,
+        )
+    )
+    for ws_dir in workspace_roots:
+        for dot in WORKSPACE_DOT_DIRS:
+            candidate_plugin_dirs.extend(
+                _collect_json_manifest_dirs(
+                    ws_dir / dot / "plugins.json",
+                    fallback_root=ws_dir,
+                    marker_relpaths=NATIVE_PLUGIN_MANIFEST_RELPATHS,
                 )
+            )
 
-            if is_enabled:
-                enabled_plugin_dirs.append(pdir)
+    enabled_plugin_dirs = []
+    seen_pdirs = set()
+    for pdir in candidate_plugin_dirs:
+        if not pdir.is_dir():
+            continue
+        try:
+            resolved_pdir = str(pdir.resolve())
+        except OSError:
+            resolved_pdir = str(pdir)
+        if resolved_pdir in seen_pdirs:
+            continue
+        seen_pdirs.add(resolved_pdir)
+
+        pname = pdir.name
+        is_native, pj_data = _read_native_plugin_manifest(pdir)
+        if pname in config_overrides:
+            is_enabled = config_overrides[pname]
+        else:
+            is_enabled = not bool(pj_data.get("disabled", False))
+
+        if (
+            is_enabled
+            and is_native
+            and (pdir / "hooks" / "hooks.json").exists()
+            and not (pdir / "hooks.json").exists()
+        ):
+            discrepancies.append(
+                {
+                    "type": "native_plugin_misplaced_hooks_json",
+                    "file": str(pdir / "hooks" / "hooks.json"),
+                    "finding": f"Native plugin '{pname}' places hooks.json inside hooks/hooks.json; Antigravity 2.0 only loads <plugin_dir>/hooks.json for native plugins.",
+                    "remediation": f"Move hooks/hooks.json to {pdir / 'hooks.json'}.",
+                }
+            )
+
+        if is_enabled:
+            enabled_plugin_dirs.append(pdir)
 
     return enabled_plugin_dirs
 
@@ -498,6 +816,19 @@ def _audit_hooks_file(hooks_path, discrepancies):
                 )
 
 
+def _sanitize_mcp_endpoint(parsed):
+    """Return a sanitized endpoint string excluding userinfo, query parameters, and fragments."""
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parsed.port
+    netloc = f"{host}:{port}" if port is not None else host
+    path = parsed.path or ""
+    if parsed.scheme and netloc:
+        return f"{parsed.scheme}://{netloc}{path}"
+    return path or "<endpoint>"
+
+
 def _audit_mcp_config(mcp_path, binaries, discrepancies):
     """Audit mcp_config.json for unsupported legacy HTTP+SSE endpoints and missing Stdio binaries."""
     try:
@@ -515,14 +846,27 @@ def _audit_mcp_config(mcp_path, binaries, discrepancies):
             continue
         url = scfg.get("url") or scfg.get("serverUrl")
         if isinstance(url, str) and url.strip():
-            parsed = urlparse(url.strip())
+            try:
+                parsed = urlparse(url.strip())
+                sanitized_url = _sanitize_mcp_endpoint(parsed)
+            except ValueError:
+                discrepancies.append(
+                    {
+                        "type": "invalid_mcp_server_url",
+                        "file": str(mcp_path),
+                        "server": sname,
+                        "finding": f"MCP server '{sname}' configures a malformed endpoint URL.",
+                        "remediation": f"Fix the 'url' value for server '{sname}' in {mcp_path.name}.",
+                    }
+                )
+                continue
             if parsed.path.rstrip("/").lower().endswith("/sse"):
                 discrepancies.append(
                     {
                         "type": "unsupported_mcp_sse_transport",
                         "file": str(mcp_path),
                         "server": sname,
-                        "finding": f"MCP server '{sname}' configures legacy SSE endpoint '{url}', which Antigravity 2.0 does not support.",
+                        "finding": f"MCP server '{sname}' configures legacy SSE endpoint '{sanitized_url}', which Antigravity 2.0 does not support.",
                         "remediation": "Point 'url' to the server's Streamable HTTP endpoint (typically '/mcp') or bridge via 'mcp-remote' over Stdio.",
                     }
                 )
@@ -754,8 +1098,18 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                     }
                 )
 
-            expanded_text = _expand_rule_includes(raw_text, rf, search_roots)
-            expanded_bytes = len(expanded_text.encode("utf-8"))
+            expanded_text, over_cap = _expand_rule_includes(
+                raw_text,
+                rf,
+                search_roots,
+                max_bytes=RULE_FILE_BYTE_CAP,
+                return_over_cap=True,
+            )
+            expanded_bytes = (
+                RULE_FILE_BYTE_CAP + 1
+                if over_cap
+                else len(expanded_text.encode("utf-8"))
+            )
             total_rule_bytes += expanded_bytes
 
             is_conditional = (
@@ -768,12 +1122,12 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
             else:
                 always_on_rule_bytes += expanded_bytes
 
-            if expanded_bytes > RULE_FILE_BYTE_CAP:
+            if over_cap or expanded_bytes > RULE_FILE_BYTE_CAP:
                 discrepancies.append(
                     {
                         "type": "rule_file_over_24kb_cap",
                         "file": str(rf),
-                        "finding": f"{rf.name} expands to {expanded_bytes} bytes (including @[label](path) includes), exceeding Antigravity's 24,000-byte per-file truncation limit.",
+                        "finding": f"{rf.name} expands beyond {RULE_FILE_BYTE_CAP} bytes (including @[label](path) includes), exceeding Antigravity's 24,000-byte per-file truncation limit.",
                         "remediation": f"Prune or split {rf.name} below 24,000 expanded bytes so trailing instructions are not truncated.",
                     }
                 )

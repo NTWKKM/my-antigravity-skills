@@ -736,20 +736,18 @@ class TestProbeEnvironment(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 2. Conditional rule (model_decision) vs always_on rule budget separation
-            # 60,000 bytes (~15,000 tokens) conditional + 32,000 bytes (~8,000 tokens) always-on:
-            # Combined raw > 20,000 tokens, ONLY if conditional were erroneously counted!
-            # Wait: let's make conditional = 60,000 bytes (~15,000 tokens) across 3 conditional files (<24KB each)
+            # 2. Conditional rule (model_decision) vs always_on rule budget separation:
+            # 80,000 bytes (~20,000 tokens) across four conditional rules (<24KB each)
+            # must NOT push the always-on budget over 20,000 tokens, whereas standalone
+            # GEMINI.md remains always-on despite its unsupported trigger: model_decision frontmatter.
             for idx in range(4):
                 (rules_dir / f"cond_{idx}.md").write_text(
                     "---\ntrigger: model_decision\ndescription: domain rule\n---\n"
                     + ("c" * 20000),
                     encoding="utf-8",
                 )
-            (rules_dir / "always.md").write_text(
-                "---\ntrigger: always_on\n---\n" + ("a" * 4000),
-                encoding="utf-8",
-            )
+            always_text = "---\ntrigger: always_on\n---\n" + ("a" * 4000)
+            (rules_dir / "always.md").write_text(always_text, encoding="utf-8")
 
             # 3. Enabled plugin rule counted, disabled plugin rule skipped, builtin plugin rule exempt
             (cfg_dir / "config.json").write_text(
@@ -804,8 +802,18 @@ class TestProbeEnvironment(unittest.TestCase):
             # Conditional rules (~80KB) + builtin (~90KB) + disabled (~23KB) must NOT push always-on budget over 20,000 tokens!
             self.assertNotIn("aggregate_rules_over_token_budget", disc_types)
             self.assertGreater(res["conditional_rule_bytes"], 75000)
-            # Always-on includes GEMINI.md expanded (~24.5KB) + always.md (~4KB) + on-plug (~1KB) + ws AGENTS.md (800) + team.md (400) < 80KB (20k tokens)
-            self.assertLess(res["estimated_rule_tokens"], 20000)
+            # Exact always-on byte total: GEMINI.md (capped over 24,000 -> 24,001) + always.md + on-plug/AGENTS.md (1000) + ws/AGENTS.md (800) + team.md (400)
+            expected_always_on = (
+                (probe_environment.RULE_FILE_BYTE_CAP + 1)
+                + len(always_text.encode("utf-8"))
+                + 1000
+                + 800
+                + 400
+            )
+            self.assertEqual(res["always_on_rule_bytes"], expected_always_on)
+            self.assertEqual(
+                res["estimated_rule_tokens"], round(expected_always_on / 4)
+            )
 
     def test_probe_antigravity_2_0_hooks_mcp_and_agents_validation(self):
         """Probe validates hooks.json event shapes/matchers/plugin placement, mcp_config.json SSE/stdio, and custom agent tool collisions."""
@@ -3176,7 +3184,7 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                             {
                                 "path": str(shared_skills),
                                 "include_only": ["keep-skill", "exp-alpha"],
-                                "exclude": ["exp-.*"],
+                                "exclude": ["exp-*"],
                             }
                         ]
                     }
@@ -3216,14 +3224,260 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             )
             self.assertFalse(inst["plugins"]["default-off"]["enabled"])
             self.assertTrue(inst["plugins"]["ag-native"]["enabled"])
-            self.assertIn("bundled-helper", inst["skills"])
-            self.assertEqual(inst["skill_to_plugin"].get("bundled-helper"), "ag-native")
+            self.assertIn("ag-native:bundled-helper", inst["skills"])
+            self.assertEqual(
+                inst["skill_to_plugin"].get("ag-native:bundled-helper"), "ag-native"
+            )
+            self.assertNotIn("bundled-helper", inst["skill_to_plugin"])
             self.assertIn("keep-skill", inst["skills"])
             self.assertNotIn("skip-skill", inst["skills"])
             self.assertNotIn("exp-alpha", inst["skills"])
             self.assertIn("ws-only-skill", inst["skills"])
             self.assertTrue(inst["skills"]["agy-customizations"]["enabled"])
             self.assertTrue(inst["skills"]["agy-customizations"].get("builtin"))
+
+    def test_review_fixes_hardening_audit_and_probe(self):
+        """Regression tests for plugin-qualified skills, overwrite notice/ID attribution, denied orchestration/MCP, single/nested manifests, MCP URL sanitization/errors, disabled plugin hooks, and plugins.json."""
+        # 1. Hook overwrite notice must anchor at start (with optional Note:) and reject command execution headers
+        self.assertIsNotNone(
+            audit_trajectories.extract_hook_overwrite_notice(
+                "Note: A pre-tool hook rewrote the arguments of this tool call (StartLine).\n1: x"
+            )
+        )
+        self.assertIsNone(
+            audit_trajectories.extract_hook_overwrite_notice(
+                "1: # file content\nA pre-tool hook rewrote the arguments"
+            )
+        )
+        self.assertIsNone(
+            audit_trajectories.extract_hook_overwrite_notice(
+                "Command exited with code 0.\n\nCommand output:\nA pre-tool hook rewrote the arguments"
+            )
+        )
+
+        # 2. Bounded glob matching (no catastrophic backtracking on pathological patterns)
+        self.assertTrue(audit_trajectories._matches_any_pattern("exp-alpha", ["exp-*"]))
+        self.assertFalse(
+            audit_trajectories._matches_any_pattern("a" * 80 + "b", ["(a+)+$"])
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = tmp_path / "cfg"
+            cfg.mkdir(parents=True)
+
+            # 3. Single-customization entry & nested include_only in skills.json + plugins.json
+            single_skill = tmp_path / "solo-skill"
+            single_skill.mkdir()
+            (single_skill / "SKILL.md").write_text(
+                "---\nname: solo-skill\n---\n", encoding="utf-8"
+            )
+
+            nested_root = tmp_path / "nested_skills"
+            (nested_root / "team" / "deep-skill").mkdir(parents=True)
+            (nested_root / "team" / "deep-skill" / "SKILL.md").write_text(
+                "---\nname: deep-skill\n---\n", encoding="utf-8"
+            )
+            (cfg / "skills.json").write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {"path": str(single_skill)},
+                            {
+                                "path": str(nested_root),
+                                "include_only": ["team/deep-skill"],
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Plugin p has bundled skill 'foo' AND standalone skill 'foo' also exists
+            p_dir = cfg / "plugins" / "p"
+            (p_dir / "skills" / "foo").mkdir(parents=True)
+            (p_dir / "plugin.json").write_text('{"name": "p"}', encoding="utf-8")
+            (p_dir / "skills" / "foo" / "SKILL.md").write_text(
+                "---\nname: foo\n---\n", encoding="utf-8"
+            )
+            (cfg / "skills" / "foo").mkdir(parents=True)
+            (cfg / "skills" / "foo" / "SKILL.md").write_text(
+                "---\nname: foo\n---\n", encoding="utf-8"
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(config_dir=cfg)
+            self.assertIn("solo-skill", inst["skills"])
+            self.assertIn("deep-skill", inst["skills"])
+            self.assertIn("p:foo", inst["skills"])
+            self.assertIn("foo", inst["skills"])
+            self.assertEqual(inst["skill_to_plugin"].get("p:foo"), "p")
+            self.assertNotIn("foo", inst["skill_to_plugin"])
+
+            # 4. Trajectory: standalone 'foo' does NOT credit plugin 'p'; denied MCP/subagent/workflow/swarm excluded; out-of-order overwrite attributed by tool_call_id
+            brain = tmp_path / "brain"
+            self._write_steps(
+                brain,
+                "conv-hardening",
+                [
+                    {
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "created_at": "2026-11-12T10:00:00Z",
+                        "content": "<USER_REQUEST>test</USER_REQUEST>",
+                    },
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "created_at": "2026-11-12T10:00:01Z",
+                        "content": "Running",
+                        "tool_calls": [
+                            {
+                                "id": "tc-1",
+                                "name": "read_file",
+                                "args": {
+                                    "Path": str(cfg / "skills" / "foo" / "SKILL.md"),
+                                    "StartLine": 1,
+                                    "EndLine": 5,
+                                },
+                            },
+                            {
+                                "id": "tc-2",
+                                "name": "call_mcp_tool",
+                                "args": {"ServerName": "srv", "ToolName": "t"},
+                            },
+                            {
+                                "id": "tc-3",
+                                "name": "invoke_subagent",
+                                "args": {"TypeName": "code-auditor", "Prompt": "x"},
+                            },
+                            {
+                                "id": "tc-4",
+                                "name": "run_workflow",
+                                "args": {"Script": "pass"},
+                            },
+                            {
+                                "id": "tc-5",
+                                "name": "swarm",
+                                "args": {"action": "status"},
+                            },
+                            {
+                                "id": "tc-6",
+                                "name": "run_command",
+                                "args": {"CommandLine": "echo ok"},
+                            },
+                        ],
+                    },
+                    # Out-of-order results: tc-6 overwrite appears before tc-1
+                    {
+                        "type": "TOOL_RESULT",
+                        "tool_call_id": "tc-6",
+                        "content": "Note: A pre-tool hook rewrote the arguments (CommandLine).\nExit code: 0",
+                    },
+                    {
+                        "type": "TOOL_RESULT",
+                        "tool_call_id": "tc-1",
+                        "content": "1: ok",
+                    },
+                    {
+                        "type": "TOOL_RESULT",
+                        "tool_call_id": "tc-2",
+                        "status": "ERROR",
+                        "content": "Encountered error in step execution: tool call denied by pre-tool hook: MCP Guard: blocked",
+                    },
+                    {
+                        "type": "TOOL_RESULT",
+                        "tool_call_id": "tc-3",
+                        "status": "ERROR",
+                        "content": "Encountered error in step execution: tool call denied by pre-tool hook: Subagent Guard: blocked",
+                    },
+                    {
+                        "type": "TOOL_RESULT",
+                        "tool_call_id": "tc-4",
+                        "status": "ERROR",
+                        "content": "Encountered error in step execution: tool call denied by pre-tool hook: Workflow Guard: blocked",
+                    },
+                    {
+                        "type": "TOOL_RESULT",
+                        "tool_call_id": "tc-5",
+                        "status": "ERROR",
+                        "content": "Encountered error in step execution: tool call denied by pre-tool hook: Swarm Guard: blocked",
+                    },
+                ],
+            )
+            summary = self._run_with_brain(tmp_path, brain, config_dir=cfg)
+            self.assertEqual(
+                summary["customization_usage"]["skills"]["foo"]["skill_read"], 1
+            )
+            self.assertEqual(summary["customization_usage"]["plugins"]["p"]["total"], 0)
+            self.assertNotIn("srv", summary["customization_usage"]["mcp_servers"])
+            self.assertNotIn("code-auditor", summary["customization_usage"]["agents"])
+            self.assertEqual(
+                summary["orchestration_telemetry"]["subagent_invocations"], 0
+            )
+            self.assertEqual(summary["orchestration_telemetry"]["workflow_runs"], 0)
+            self.assertEqual(summary["orchestration_telemetry"]["swarm_calls"], 0)
+            self.assertEqual(
+                summary["hook_overwrites"]["by_tool"].get("run_command"), 1
+            )
+            self.assertNotIn("read_file", summary["hook_overwrites"]["by_tool"])
+
+            # 5. probe_environment: disabled plugin hooks/hooks.json ignored, plugins.json discovered, MCP URL sanitized & ValueError handled
+            tmp_home = tmp_path / "probe_home"
+            p_cfg = tmp_home / ".gemini" / "config"
+            p_cfg.mkdir(parents=True)
+            (p_cfg / "GEMINI.md").write_text("# ok\n", encoding="utf-8")
+            (p_cfg / "config.json").write_text(
+                json.dumps({"plugins": {"disabled-plug": {"enabled": False}}}),
+                encoding="utf-8",
+            )
+            dis_p = p_cfg / "plugins" / "disabled-plug"
+            (dis_p / "hooks").mkdir(parents=True)
+            (dis_p / "plugin.json").write_text(
+                '{"name": "disabled-plug"}', encoding="utf-8"
+            )
+            (dis_p / "hooks" / "hooks.json").write_text("{}", encoding="utf-8")
+
+            ext_plug = tmp_path / "ext-plug"
+            (ext_plug / "rules").mkdir(parents=True)
+            (ext_plug / "plugin.json").write_text(
+                '{"name": "ext-plug"}', encoding="utf-8"
+            )
+            (ext_plug / "rules" / "AGENTS.md").write_text("e" * 500, encoding="utf-8")
+            (p_cfg / "plugins.json").write_text(
+                json.dumps({"entries": [{"path": str(ext_plug)}]}), encoding="utf-8"
+            )
+            (p_cfg / "mcp_config.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "bad-url": {"url": "http://[::1/sse"},
+                            "secret-sse": {
+                                "url": "https://user:supersecret@example.com:8443/api/sse?token=abc123#frag"
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                probe_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            discs = probe_res["discrepancies"]
+            disc_types = [d["type"] for d in discs]
+            self.assertNotIn("native_plugin_misplaced_hooks_json", disc_types)
+            self.assertIn("invalid_mcp_server_url", disc_types)
+            self.assertIn("unsupported_mcp_sse_transport", disc_types)
+            sse_disc = next(
+                d for d in discs if d["type"] == "unsupported_mcp_sse_transport"
+            )
+            self.assertIn("https://example.com:8443/api/sse", sse_disc["finding"])
+            self.assertNotIn("supersecret", sse_disc["finding"])
+            self.assertNotIn("token=abc123", sse_disc["finding"])
+            self.assertNotIn("#frag", sse_disc["finding"])
+            # ext-plug rule from plugins.json was counted
+            self.assertGreaterEqual(probe_res["always_on_rule_bytes"], 500)
 
 
 if __name__ == "__main__":
