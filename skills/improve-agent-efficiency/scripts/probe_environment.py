@@ -124,6 +124,7 @@ def probe_host_binaries():
 
 
 RULE_FILE_BYTE_CAP = 24000
+MAX_RULE_INCLUDE_VISITS = 256
 AGGREGATE_RULES_TOKEN_BUDGET = 20000
 
 RULE_INCLUDE_RE = re.compile(
@@ -217,13 +218,13 @@ def _truncate_utf8_to_bytes(text, max_bytes):
 
 
 def _expand_rule_includes_impl(
-    text, rule_file, search_roots, visited, depth, max_bytes, state
+    text, rule_file, search_roots, visited, depth, max_bytes, max_visits, state
 ):
-    if state["exceeded"] or not text:
+    if state["exceeded"] or state["visit_limit_exceeded"] or not text:
         return ""
 
     def _append_chunk(parts, chunk):
-        if not chunk or state["exceeded"]:
+        if not chunk or state["exceeded"] or state["visit_limit_exceeded"]:
             return
         chunk_bytes = len(chunk.encode("utf-8"))
         if max_bytes is not None and state["bytes"] + chunk_bytes > max_bytes:
@@ -252,13 +253,19 @@ def _expand_rule_includes_impl(
     for match in RULE_INCLUDE_RE.finditer(text):
         _append_chunk(parts, text[pos : match.start()])
         pos = match.end()
-        if state["exceeded"]:
+        if state["exceeded"] or state["visit_limit_exceeded"]:
             break
 
         rel_raw = (match.group(1) or "").strip().strip("\"'")
         if not rel_raw or "://" in rel_raw or rel_raw.startswith("#"):
             _append_chunk(parts, match.group(0))
             continue
+
+        if max_visits is not None:
+            if state["visits"] >= max_visits:
+                state["visit_limit_exceeded"] = True
+                break
+            state["visits"] += 1
 
         candidates = [rule_file.parent / rel_raw] + [
             root / rel_raw for root in search_roots if root is not None
@@ -291,6 +298,7 @@ def _expand_rule_includes_impl(
                         next_visited,
                         depth + 1,
                         max_bytes,
+                        max_visits,
                         state,
                     )
                     if expanded:
@@ -301,10 +309,10 @@ def _expand_rule_includes_impl(
                 continue
         if not matched_cand:
             _append_chunk(parts, match.group(0))
-        if state["exceeded"]:
+        if state["exceeded"] or state["visit_limit_exceeded"]:
             break
 
-    if not state["exceeded"] and pos < len(text):
+    if not state["exceeded"] and not state["visit_limit_exceeded"] and pos < len(text):
         _append_chunk(parts, text[pos:])
     return "".join(parts)
 
@@ -316,13 +324,22 @@ def _expand_rule_includes(
     _visited=None,
     _depth=0,
     max_bytes=None,
+    max_visits=MAX_RULE_INCLUDE_VISITS,
     return_over_cap=False,
+    return_status=False,
 ):
-    """Expand @[label](path) includes up to 5 levels deep with optional byte cap."""
-    state = {"bytes": 0, "exceeded": False}
+    """Expand @[label](path) includes up to 5 levels deep with optional byte and visit caps."""
+    state = {
+        "bytes": 0,
+        "exceeded": False,
+        "visits": 0,
+        "visit_limit_exceeded": False,
+    }
     expanded = _expand_rule_includes_impl(
-        text, rule_file, search_roots, _visited, _depth, max_bytes, state
+        text, rule_file, search_roots, _visited, _depth, max_bytes, max_visits, state
     )
+    if return_status:
+        return expanded, state["exceeded"], state["visit_limit_exceeded"]
     if return_over_cap:
         return expanded, state["exceeded"]
     return expanded
@@ -1098,12 +1115,13 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                     }
                 )
 
-            expanded_text, over_cap = _expand_rule_includes(
+            expanded_text, over_cap, visit_limit_exceeded = _expand_rule_includes(
                 raw_text,
                 rf,
                 search_roots,
                 max_bytes=RULE_FILE_BYTE_CAP,
-                return_over_cap=True,
+                max_visits=MAX_RULE_INCLUDE_VISITS,
+                return_status=True,
             )
             expanded_bytes = (
                 RULE_FILE_BYTE_CAP + 1
@@ -1129,6 +1147,15 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                         "file": str(rf),
                         "finding": f"{rf.name} expands beyond {RULE_FILE_BYTE_CAP} bytes (including @[label](path) includes), exceeding Antigravity's 24,000-byte per-file truncation limit.",
                         "remediation": f"Prune or split {rf.name} below 24,000 expanded bytes so trailing instructions are not truncated.",
+                    }
+                )
+            if visit_limit_exceeded:
+                discrepancies.append(
+                    {
+                        "type": "rule_include_expansion_limit_exceeded",
+                        "file": str(rf),
+                        "finding": f"{rf.name} exceeded the {MAX_RULE_INCLUDE_VISITS}-include expansion limit while resolving @[label](path) directives.",
+                        "remediation": f"Reduce nested or repeated @[label](path) include fan-out in {rf.name} so rule expansion completes predictably.",
                     }
                 )
             combined_content += "\n" + expanded_text

@@ -3479,6 +3479,29 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             # ext-plug rule from plugins.json was counted
             self.assertGreaterEqual(probe_res["always_on_rule_bytes"], 500)
 
+    def test_probe_empty_include_fanout_bounded_by_visit_limit(self):
+        """Repeated empty @[label](path) include fan-out must terminate at MAX_RULE_INCLUDE_VISITS with a distinct discrepancy."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_home = Path(tmp) / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            inc_dir = cfg_dir / "inc"
+            inc_dir.mkdir(parents=True)
+
+            # 4-level DAG of 20 contiguous includes per level ending in an empty file (20^4 = 160,000 leaves, 0 output bytes)
+            (inc_dir / "leaf.md").write_text("", encoding="utf-8")
+            (inc_dir / "l3.md").write_text("@[x](inc/leaf.md)" * 20, encoding="utf-8")
+            (inc_dir / "l2.md").write_text("@[x](inc/l3.md)" * 20, encoding="utf-8")
+            (inc_dir / "l1.md").write_text("@[x](inc/l2.md)" * 20, encoding="utf-8")
+            (cfg_dir / "GEMINI.md").write_text("@[x](inc/l1.md)" * 20, encoding="utf-8")
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies({})
+
+            disc_types = [d["type"] for d in res["discrepancies"]]
+            self.assertIn("rule_include_expansion_limit_exceeded", disc_types)
+            self.assertNotIn("rule_file_over_24kb_cap", disc_types)
+            self.assertEqual(res["always_on_rule_bytes"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
