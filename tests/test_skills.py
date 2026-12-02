@@ -3,6 +3,7 @@
 
 import io
 import json
+import os
 import shlex
 import sys
 import tempfile
@@ -4518,26 +4519,27 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             tmp_path = Path(tmp)
             a_dir = tmp_path / "some_dir"
             a_dir.mkdir()
-            non_exec = tmp_path / "not_exec.sh"
-            non_exec.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
-            non_exec.chmod(0o644)
             exec_file = tmp_path / "run_exec.sh"
             exec_file.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
             exec_file.chmod(0o755)
 
+            servers = {
+                "dir_srv": {"command": str(a_dir)},
+                "exec_srv": {"command": str(exec_file)},
+                "bare_missing": {"command": "definitely_missing_bin_xyz"},
+                "bare_present": {"command": "custom_bin"},
+            }
+            expected_flagged = {"dir_srv", "bare_missing"}
+            if os.name != "nt":
+                non_exec = tmp_path / "not_exec.sh"
+                non_exec.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+                non_exec.chmod(0o644)
+                servers["non_exec_srv"] = {"command": str(non_exec)}
+                expected_flagged.add("non_exec_srv")
+
             mcp_path = tmp_path / "mcp_config.json"
             mcp_path.write_text(
-                json.dumps(
-                    {
-                        "mcpServers": {
-                            "dir_srv": {"command": str(a_dir)},
-                            "non_exec_srv": {"command": str(non_exec)},
-                            "exec_srv": {"command": str(exec_file)},
-                            "bare_missing": {"command": "definitely_missing_bin_xyz"},
-                            "bare_present": {"command": "custom_bin"},
-                        }
-                    }
-                ),
+                json.dumps({"mcpServers": servers}),
                 encoding="utf-8",
             )
             discs = []
@@ -4547,7 +4549,7 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             flagged = {
                 d["server"] for d in discs if d["type"] == "missing_mcp_command_binary"
             }
-            self.assertEqual(flagged, {"dir_srv", "non_exec_srv", "bare_missing"})
+            self.assertEqual(flagged, expected_flagged)
 
     def test_rule_include_unreadable_fallback_empty_and_24kb_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
