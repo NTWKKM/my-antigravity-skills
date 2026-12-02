@@ -976,6 +976,7 @@ def _collect_json_manifest_dirs(
 
     cache_key = (
         resolved_mf,
+        _depth,
         str(fallback_root) if fallback_root is not None else "",
         tuple(marker_relpaths or ()),
     )

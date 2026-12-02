@@ -324,6 +324,11 @@ def _expand_rule_includes_impl(
                             unclosed_idx = inc_text.find("@[", last_match_end)
                             if unclosed_idx != -1:
                                 inc_text = inc_text[:unclosed_idx]
+                            elif (
+                                inc_text.endswith("@")
+                                and len(inc_text) > last_match_end
+                            ):
+                                inc_text = inc_text[:-1]
                     else:
                         inc_text = cand.read_text(encoding="utf-8", errors="ignore")
                     next_visited = set(next_base_visited)
@@ -548,6 +553,7 @@ def _collect_json_manifest_dirs(
 
     cache_key = (
         resolved_mf,
+        _depth,
         str(fallback_root) if fallback_root is not None else "",
         tuple(marker_relpaths or ()),
     )

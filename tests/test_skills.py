@@ -3776,6 +3776,27 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                 )
                 self.assertEqual([d.name for d in depth_dirs], ["deep_plug"])
 
+            # Reverse order (shallow-then-deep): shallow visit caches shared_top (with exclude),
+            # and a later deep visit at depth 7 must NOT bypass the depth limit via the shallow cache.
+            shallow_first_root = tmp_path / "shallow_first_root.json"
+            shallow_first_root.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {"path": str(shared_top), "exclude": ["deep_plug"]},
+                            {"path": str(prev_m)},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for mod in (audit_trajectories, probe_environment):
+                sf_dirs = mod._collect_json_manifest_dirs(
+                    shallow_first_root,
+                    marker_relpaths=mod.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                )
+                self.assertEqual(sf_dirs, [])
+
             # Repeated inheritance amplification with non-empty leaf must stay deduplicated and bounded
             amp_leaf = tmp_path / "amp_7.json"
             amp_leaf.write_text(
@@ -3845,6 +3866,39 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             self.assertNotIn("rule_file_over_24kb_cap", huge_disc_types)
             self.assertIn("rule_include_expansion_limit_exceeded", huge_disc_types)
             self.assertTrue(huge_res["rule_totals_incomplete"])
+
+            # Boundary split between '@' and '[' right at MAX_RULE_INCLUDE_INPUT_BYTES:
+            # 1st include consumes MAX_RULE_INCLUDE_INPUT_BYTES - 1 raw bytes (expanding to ""),
+            # rule emits exactly 24,000 bytes, then 2nd include starts with "@[" (only '@' fits).
+            (inc_dir / "empty.md").write_text("", encoding="utf-8")
+            prefix_label_len = (
+                probe_environment.MAX_RULE_INCLUDE_INPUT_BYTES
+                - 1
+                - len("@[](inc/empty.md)")
+            )
+            (inc_dir / "consume_input.md").write_text(
+                f"@[{'a' * prefix_label_len}](inc/empty.md)", encoding="utf-8"
+            )
+            (inc_dir / "tail_empty.md").write_text(
+                "@[t](inc/empty.md)", encoding="utf-8"
+            )
+            (cfg_dir / "GEMINI.md").write_text(
+                "@[c](inc/consume_input.md)"
+                + ("b" * probe_environment.RULE_FILE_BYTE_CAP)
+                + "@[t](inc/tail_empty.md)",
+                encoding="utf-8",
+            )
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                split_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}
+                )
+            split_disc_types = [d["type"] for d in split_res["discrepancies"]]
+            self.assertNotIn("rule_file_over_24kb_cap", split_disc_types)
+            self.assertIn("rule_include_expansion_limit_exceeded", split_disc_types)
+            self.assertEqual(
+                split_res["always_on_rule_bytes"], probe_environment.RULE_FILE_BYTE_CAP
+            )
+            self.assertTrue(split_res["rule_totals_incomplete"])
 
 
 if __name__ == "__main__":
