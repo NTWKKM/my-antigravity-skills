@@ -136,7 +136,7 @@ Consult [`references/remediation_patterns.md`](references/remediation_patterns.m
    - Use `PostToolUse` (`matcher: "edit_file|write_file|replace_file_content|write_to_file"`) for automatic formatting/linting across Antigravity 2.0 and legacy surfaces.
    - Use `SessionStart` for one-time startup context rather than `PreInvocation` `systemMessage` (which persists across turns; avoid deprecated `ephemeralMessage`), and place native plugin hooks directly at `<plugin_dir>/hooks.json`.
 3. **Layer 3 — Global Rules (`~/.gemini/config/GEMINI.md`, `AGENTS.md` & `rules/*.md`):**
-   - Fix false binary claims, keep standalone `GEMINI.md`/`AGENTS.md` frontmatter-free, disclose domain rules in `rules/*.md` with `trigger: model_decision`, and verify that every rule file stays strictly under **`24,000` expanded bytes** and always-on rules remain under **`20,000` tokens**.
+   - Fix false binary claims, keep standalone `GEMINI.md`/`AGENTS.md` frontmatter-free, disclose domain rules in `rules/*.md` with `trigger: model_decision`, and verify that every rule file stays within **`24,000` expanded bytes** (`<= 24,000`) and always-on rules remain within **`20,000` tokens** (`<= 20,000`).
 4. **Layer 4 — Workspace Customizations (`<repo_root>/AGENTS.md` & `.agents/`):**
    - Codify repo-specific runtime pinning (`uv run`, `pnpm`), `PYTHONPATH`, build/test commands, pre-build process cleanup, and `.agents/skills.json`, `.agents/plugins.json`, or `.agents/hooks.json` using the templates in [`references/remediation_patterns.md`](references/remediation_patterns.md).
 
@@ -144,6 +144,6 @@ Consult [`references/remediation_patterns.md`](references/remediation_patterns.m
 
 Verify every applied change before finishing the turn:
 1. **Host Binaries:** Run `<binary> --version` and confirm exit code `0`.
-2. **Rule Budgets & Hooks:** Re-run `probe_environment.py "<ScratchDir>" --workspace "<workspace>"` separately for every workspace modified in Phase 4 (each run accepts only one `--workspace`), or run `probe_environment.py "<ScratchDir>"` once without `--workspace` when Phase 4 modifies no workspaces (global-only changes), confirming `discrepancies` is empty and all rule files are `< 24,000` bytes.
+2. **Rule Budgets & Hooks:** Re-run `probe_environment.py "<ScratchDir>" --workspace "<workspace>"` separately for every workspace modified in Phase 4 (each run accepts only one `--workspace`), or run `probe_environment.py "<ScratchDir>"` once without `--workspace` when Phase 4 modifies no workspaces (global-only changes), confirming `discrepancies` is empty, `rule_totals_incomplete` is `false`, and all rule files are `<= 24,000` expanded bytes.
 3. **Workspace Commands:** Execute the target repository's test/lint commands to confirm zero regression.
 4. **Report:** Present the comparative metrics, root-cause incident trace, and verified remediations to the user.

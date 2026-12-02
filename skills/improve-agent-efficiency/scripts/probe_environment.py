@@ -561,6 +561,7 @@ def _collect_json_manifest_dirs(
         _depth,
         str(fallback_root) if fallback_root is not None else "",
         tuple(marker_relpaths or ()),
+        frozenset(active_visited),
     )
     if cache_key in _state["cache"]:
         return list(_state["cache"][cache_key])
@@ -595,15 +596,20 @@ def _collect_json_manifest_dirs(
         if field_name not in obj:
             return [], True
         raw_val = obj[field_name]
-        if isinstance(raw_val, list):
+        if isinstance(raw_val, list) and all(isinstance(item, str) for item in raw_val):
             return raw_val, True
         if discrepancies is not None:
             label = field_label or field_name
+            if isinstance(raw_val, list):
+                bad_item = next(item for item in raw_val if not isinstance(item, str))
+                got_desc = f"array containing {'null' if bad_item is None else type(bad_item).__name__}"
+            else:
+                got_desc = "null" if raw_val is None else type(raw_val).__name__
             discrepancies.append(
                 {
                     "type": "invalid_manifest_field",
                     "file": str(manifest_file),
-                    "finding": f"{manifest_file.name} field '{label}' must be a JSON array, got {'null' if raw_val is None else type(raw_val).__name__}.",
+                    "finding": f"{manifest_file.name} field '{label}' must be a JSON array of strings, got {got_desc}.",
                     "remediation": f"Update '{label}' in {manifest_file.name} to a JSON array of pattern strings.",
                 }
             )
@@ -1408,6 +1414,8 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                 )
             combined_content += "\n" + expanded_text
         except Exception as exc:
+            if str(rf) not in incomplete_rule_files:
+                incomplete_rule_files.append(str(rf))
             discrepancies.append(
                 {
                     "type": "rule_file_read_error",

@@ -1008,6 +1008,14 @@ def _collect_json_manifest_dirs(
             seen_discovered.add(rd)
             discovered.append(dpath)
 
+    def _validate_filter_list(obj, field_name):
+        if field_name not in obj:
+            return [], True
+        raw_val = obj[field_name]
+        if isinstance(raw_val, list) and all(isinstance(p, str) for p in raw_val):
+            return raw_val, True
+        return [], False
+
     raw_inherits = data.get("inherits")
     inherits_list = raw_inherits if isinstance(raw_inherits, list) else []
     for inh in inherits_list:
@@ -1015,13 +1023,15 @@ def _collect_json_manifest_dirs(
             break
         if not isinstance(inh, dict):
             continue
+        inc_only, inc_valid = _validate_filter_list(inh, "include_only")
+        exc_list, exc_valid = _validate_filter_list(inh, "exclude")
+        if not inc_valid or not exc_valid:
+            continue
         inh_path = _resolve_manifest_path(
             inh.get("path"), manifest_file, fallback_root=fallback_root
         )
         if inh_path is None:
             continue
-        inc_only = inh.get("include_only")
-        exc_list = inh.get("exclude")
         for child_dir in _collect_json_manifest_dirs(
             inh_path,
             fallback_root=fallback_root,
@@ -1038,11 +1048,15 @@ def _collect_json_manifest_dirs(
                 continue
             _add_discovered(child_dir)
 
-    top_exclude = data.get("exclude")
+    top_exclude, _ = _validate_filter_list(data, "exclude")
     raw_entries = data.get("entries")
     entries_list = raw_entries if isinstance(raw_entries, list) else []
     for ent in entries_list:
         if not isinstance(ent, dict):
+            continue
+        inc_only, inc_valid = _validate_filter_list(ent, "include_only")
+        exc_list, exc_valid = _validate_filter_list(ent, "exclude")
+        if not inc_valid or not exc_valid:
             continue
         ent_raw = _resolve_manifest_path(
             ent.get("path"), manifest_file, fallback_root=fallback_root
@@ -1050,8 +1064,6 @@ def _collect_json_manifest_dirs(
         ent_dir = _normalize_manifest_entry_dir(ent_raw, marker_relpaths)
         if ent_dir is None or not ent_dir.exists() or not ent_dir.is_dir():
             continue
-        inc_only = ent.get("include_only")
-        exc_list = ent.get("exclude")
         if _has_customization_marker(ent_dir, marker_relpaths):
             ename = ent_dir.name
             if inc_only and not _matches_any_pattern(ename, inc_only):
@@ -3980,6 +3992,7 @@ def run_audit(
             dict.fromkeys(
                 list(installed_customizations.get("mcp_servers", {}).keys())
                 + list(installed_customizations.get("mcp_alias_to_server", {}).keys())
+                + list(installed_customizations.get("ambiguous_mcp_names", ()))
             )
         ),
         skill_paths=installed_customizations.get("skill_paths"),

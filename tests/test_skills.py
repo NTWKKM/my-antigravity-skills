@@ -4187,9 +4187,12 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             (dir_a / "local_plug" / "plugin.json").write_text("{}", encoding="utf-8")
             (dir_b / "local_plug").mkdir(parents=True)
             (dir_b / "local_plug" / "plugin.json").write_text("{}", encoding="utf-8")
-            try:
-                (dir_a / "plugins.json").symlink_to(shared_m)
-                (dir_b / "plugins.json").symlink_to(shared_m)
+            with self.subTest("symlinks"):
+                try:
+                    (dir_a / "plugins.json").symlink_to(shared_m)
+                    (dir_b / "plugins.json").symlink_to(shared_m)
+                except OSError as exc:
+                    self.skipTest(f"symlinks unavailable: {exc}")
                 parent_m = tmp_path / "parent_symlinks.json"
                 parent_m.write_text(
                     json.dumps(
@@ -4220,8 +4223,11 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                 (real_p / "plugin.json").write_text("{}", encoding="utf-8")
                 alias_a = tmp_path / "alias_a"
                 alias_b = tmp_path / "alias_b"
-                alias_a.symlink_to(real_p)
-                alias_b.symlink_to(real_p)
+                try:
+                    alias_a.symlink_to(real_p)
+                    alias_b.symlink_to(real_p)
+                except OSError as exc:
+                    self.skipTest(f"symlinks unavailable: {exc}")
                 leaf_m = tmp_path / "leaf_aliases.json"
                 leaf_m.write_text(
                     json.dumps(
@@ -4259,8 +4265,11 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                 # Directory-scan entry containing two symlinks to the same plugin preserves both names for parent filter
                 scan_dir = tmp_path / "scan_aliases"
                 scan_dir.mkdir()
-                (scan_dir / "dir_alpha").symlink_to(real_p)
-                (scan_dir / "dir_beta").symlink_to(real_p)
+                try:
+                    (scan_dir / "dir_alpha").symlink_to(real_p)
+                    (scan_dir / "dir_beta").symlink_to(real_p)
+                except OSError as exc:
+                    self.skipTest(f"symlinks unavailable: {exc}")
                 scan_child = tmp_path / "scan_child.json"
                 scan_child.write_text(
                     json.dumps({"entries": [{"path": str(scan_dir)}]}),
@@ -4282,8 +4291,221 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                     marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
                 )
                 self.assertEqual([d.name for d in scan_filtered], ["dir_beta"])
-            except OSError:
-                pass
+
+    def test_review_fixes_ambiguous_mcp_filters_read_error_and_cache_ancestors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            valid_plug = tmp_path / "valid_plug"
+            valid_plug.mkdir()
+            (valid_plug / "plugin.json").write_text("{}", encoding="utf-8")
+            bad_plug = tmp_path / "bad_plug"
+            bad_plug.mkdir()
+            (bad_plug / "plugin.json").write_text("{}", encoding="utf-8")
+
+            # 1) probe_environment rejects non-string elements in filter arrays
+            mf_probe = tmp_path / "probe_non_str_filter.json"
+            mf_probe.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {"path": str(bad_plug), "include_only": ["bad_*", 123]},
+                            {"path": str(valid_plug), "include_only": ["valid_*"]},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            discs = []
+            probe_dirs = probe_environment._collect_json_manifest_dirs(
+                mf_probe,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                discrepancies=discs,
+            )
+            self.assertEqual(probe_dirs, [valid_plug])
+            self.assertIn("invalid_manifest_field", [d["type"] for d in discs])
+
+            # 2) audit_trajectories skips malformed include_only/exclude without TypeError
+            mf_audit = tmp_path / "audit_malformed_filter.json"
+            mf_audit.write_text(
+                json.dumps(
+                    {
+                        "exclude": 42,
+                        "entries": [
+                            {"path": str(bad_plug), "include_only": 123},
+                            {"path": str(bad_plug), "exclude": ["x", None]},
+                            {"path": str(valid_plug), "include_only": ["valid_*"]},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            audit_dirs = audit_trajectories._collect_json_manifest_dirs(
+                mf_audit,
+                marker_relpaths=audit_trajectories.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+            )
+            self.assertEqual(audit_dirs, [valid_plug])
+
+            # 3) Rule-file read error marks rule_totals_incomplete and adds incomplete_rule_files
+            tmp_home = tmp_path / "home_read_err"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+            bad_rule = cfg_dir / "GEMINI.md"
+            bad_rule.write_text("placeholder", encoding="utf-8")
+            with (
+                mock.patch.object(Path, "home", return_value=tmp_home),
+                mock.patch.object(
+                    probe_environment,
+                    "_expand_rule_includes",
+                    side_effect=PermissionError("denied"),
+                ),
+            ):
+                err_res = probe_environment.probe_global_configuration_discrepancies({})
+            self.assertTrue(err_res["rule_totals_incomplete"])
+            self.assertIn(str(bad_rule), err_res["incomplete_rule_files"])
+            self.assertIn(
+                "rule_file_read_error", [d["type"] for d in err_res["discrepancies"]]
+            )
+
+            # 4) Manifest cache_key includes active_visited so cycle pruning is not bypassed
+            p_b = tmp_path / "plug_b"
+            p_b.mkdir()
+            (p_b / "plugin.json").write_text("{}", encoding="utf-8")
+            p_c = tmp_path / "plug_c"
+            p_c.mkdir()
+            (p_c / "plugin.json").write_text("{}", encoding="utf-8")
+            m_a = tmp_path / "m_a.json"
+            m_b = tmp_path / "m_b.json"
+            m_c = tmp_path / "m_c.json"
+            m_root = tmp_path / "m_root.json"
+            # Path 1: root -> A -> C -> B (no cycle; C caches B's entry under ancestors {root, A})
+            # Path 2: root -> B -> C -> B (cycle on B; must NOT reuse C's cache from {root, A})
+            m_c.write_text(
+                json.dumps(
+                    {
+                        "inherits": [{"path": str(m_b)}],
+                        "entries": [{"path": str(p_c)}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            m_a.write_text(
+                json.dumps({"inherits": [{"path": str(m_c)}]}), encoding="utf-8"
+            )
+            m_b.write_text(
+                json.dumps({"entries": [{"path": str(p_b)}]}),
+                encoding="utf-8",
+            )
+            m_root.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {"path": str(m_a)},
+                            {"path": str(m_b), "include_only": ["plug_b"]},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state = {
+                "visits": 0,
+                "max_visits": 64,
+                "budget_exceeded": False,
+                "reported_budget_exceeded": False,
+                "cache": {},
+                "hit_cycle": False,
+                "hit_depth_limit": False,
+            }
+            # First visit C via A (ancestors {root, A}) -> caches C with plug_b + plug_c
+            # Then visit B -> C (ancestors {root, B}) -> C->B is a cycle, so C must return only plug_c
+            c_via_a = probe_environment._collect_json_manifest_dirs(
+                m_c,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                _visited={str(m_root.resolve()), str(m_a.resolve())},
+                _depth=2,
+                _state=state,
+            )
+            self.assertEqual({d.name for d in c_via_a}, {"plug_b", "plug_c"})
+            c_via_b = probe_environment._collect_json_manifest_dirs(
+                m_c,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                _visited={str(m_root.resolve()), str(m_b.resolve())},
+                _depth=2,
+                _state=state,
+            )
+            self.assertEqual([d.name for d in c_via_b], ["plug_c"])
+            # Sibling reference with identical ancestor set {root, A} reuses cache (no extra visits)
+            visits_before = state["visits"]
+            c_via_a_again = probe_environment._collect_json_manifest_dirs(
+                m_c,
+                marker_relpaths=probe_environment.NATIVE_PLUGIN_MANIFEST_RELPATHS,
+                _visited={str(m_root.resolve()), str(m_a.resolve())},
+                _depth=2,
+                _state=state,
+            )
+            self.assertEqual({d.name for d in c_via_a_again}, {"plug_b", "plug_c"})
+            self.assertEqual(state["visits"], visits_before + 1)
+
+            # 5) Ambiguous MCP names are passed to parse_conversations for longest-prefix matching
+            tmp_ag = tmp_path / "ag_ambig"
+            cfg_ag = tmp_ag / "config"
+            plugs_ag = cfg_ag / "plugins"
+            for pname in ("plug_one", "plug_two"):
+                pdir = plugs_ag / pname
+                pdir.mkdir(parents=True)
+                (pdir / "plugin.json").write_text(
+                    json.dumps({"name": pname}), encoding="utf-8"
+                )
+                (pdir / "mcp_config.json").write_text(
+                    json.dumps({"mcpServers": {"shared_srv": {"command": "echo"}}}),
+                    encoding="utf-8",
+                )
+            brain_ag = tmp_ag / "antigravity" / "brain" / "conv-ambig"
+            log_dir = brain_ag / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            ts = "2026-04-01T10:00:00Z"
+            events = [
+                {"type": "USER_INPUT", "timestamp": ts, "content": "check mcp"},
+                {
+                    "type": "agent_response",
+                    "timestamp": ts,
+                    "tool_calls": [
+                        {"name": "mcp_shared_srv_list_items", "args": {}},
+                    ],
+                },
+            ]
+            (log_dir / "transcript_full.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8"
+            )
+            out_dir = tmp_path / "out_ambig"
+            with (
+                mock.patch.object(
+                    audit_trajectories,
+                    "locate_antigravity_dir",
+                    return_value=tmp_ag / "antigravity",
+                ),
+                mock.patch.object(
+                    audit_trajectories,
+                    "locate_brain_directories",
+                    return_value=[tmp_ag / "antigravity" / "brain"],
+                ),
+                mock.patch.object(
+                    audit_trajectories,
+                    "locate_ide_workspace_storage",
+                    return_value=None,
+                ),
+            ):
+                audit_trajectories.run_audit(
+                    output_dir=str(out_dir),
+                    auto_exclude_audit=False,
+                    config_dir=cfg_ag,
+                )
+            summary = json.loads(
+                (out_dir / "trajectory_audit_summary.json").read_text(encoding="utf-8")
+            )
+            cu = summary["customization_usage"]
+            self.assertEqual(cu["mcp_servers"]["shared_srv"]["mcp"], 1)
+            self.assertEqual(cu["plugins"]["plug_one"]["total"], 0)
+            self.assertEqual(cu["plugins"]["plug_two"]["total"], 0)
 
 
 if __name__ == "__main__":
