@@ -4069,6 +4069,7 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             self.assertNotIn("alpha_search", inst2["mcp_servers"])
             self.assertNotIn("alpha_search", inst2["mcp_alias_to_server"])
             self.assertNotIn("alpha_search", inst2["mcp_to_plugin"])
+            self.assertIn("alpha_search", inst2["ambiguous_mcp_names"])
             usage2 = audit_trajectories.aggregate_customization_usage(
                 [
                     {
@@ -4076,6 +4077,7 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                         "customization_events": [
                             ("mcp_servers", "gamma_alpha_search", "mcp"),
                             ("mcp_servers", "beta_search", "mcp"),
+                            ("mcp_servers", "alpha_search", "mcp"),
                         ],
                     }
                 ],
@@ -4084,6 +4086,7 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             self.assertEqual(usage2["mcp_servers"]["gamma_alpha_search"]["mcp"], 1)
             self.assertEqual(usage2["mcp_servers"]["beta_search"]["mcp"], 1)
             self.assertEqual(usage2["mcp_servers"]["alpha:search"]["mcp"], 0)
+            self.assertEqual(usage2["mcp_servers"]["alpha_search"]["mcp"], 1)
             self.assertEqual(usage2["plugins"]["gamma"]["mcp"], 1)
             self.assertEqual(usage2["plugins"]["beta"]["mcp"], 1)
             self.assertEqual(usage2["plugins"]["alpha"]["mcp"], 0)

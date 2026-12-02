@@ -1370,6 +1370,11 @@ def discover_installed_customizations(
     for sname in global_mcp_entries:
         mcp_name_counts[sname] += 1
 
+    ambiguous_mcp_names = set()
+    for name in set(mcp_name_counts) | set(mcp_alias_counts):
+        if mcp_name_counts[name] + mcp_alias_counts[name] > 1:
+            ambiguous_mcp_names.add(name)
+
     for sname, enabled in global_mcp_entries.items():
         mcp_servers[sname] = {"enabled": enabled}
 
@@ -1464,6 +1469,7 @@ def discover_installed_customizations(
         "agents": agents,
         "mcp_to_plugin": mcp_to_plugin,
         "mcp_alias_to_server": mcp_alias_to_server,
+        "ambiguous_mcp_names": sorted(ambiguous_mcp_names),
         "agent_to_plugin": agent_to_plugin,
         "skill_to_plugin": skill_to_plugin,
         "skill_paths": skill_paths,
@@ -1477,6 +1483,7 @@ def aggregate_customization_usage(conv_list, installed=None):
     mcp_to_plugin = dict(KNOWN_PLUGIN_MCP_PREFIXES)
     mcp_to_plugin.update(inst.get("mcp_to_plugin", {}))
     mcp_alias_to_server = dict(inst.get("mcp_alias_to_server", {}))
+    ambiguous_mcp_names = set(inst.get("ambiguous_mcp_names", ()))
     agent_to_plugin = dict(inst.get("agent_to_plugin", {}))
     skill_to_plugin = dict(inst.get("skill_to_plugin", {}))
 
@@ -1522,6 +1529,8 @@ def aggregate_customization_usage(conv_list, installed=None):
     def _resolve_mcp_server_name(sname):
         if sname in records["mcp_servers"]:
             return sname
+        if sname in ambiguous_mcp_names:
+            return sname
         alias_target = mcp_alias_to_server.get(sname)
         if alias_target and alias_target in records["mcp_servers"]:
             return alias_target
@@ -1539,6 +1548,8 @@ def aggregate_customization_usage(conv_list, installed=None):
         return sname
 
     def _resolve_mcp_parent_plugin(sname):
+        if sname in ambiguous_mcp_names:
+            return None
         if sname in mcp_to_plugin:
             return mcp_to_plugin[sname]
         if "_" in sname:
