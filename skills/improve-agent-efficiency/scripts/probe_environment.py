@@ -269,11 +269,9 @@ def _extract_frontmatter_info(text):
                     scalars[key] = ""
                     active_list_key = key
             else:
-                if key in ("globs", "glob") and raw_val.lower() in (
-                    "null",
-                    "~",
-                    "true",
-                    "false",
+                if key in ("globs", "glob") and (
+                    raw_val.lower() in ("null", "~", "true", "false")
+                    or (raw_val.startswith("{") and raw_val.endswith("}"))
                 ):
                     scalars["__globs_non_string__"] = "true"
                     scalars[key] = ""
@@ -368,9 +366,14 @@ def _expand_rule_includes_impl(
                 break
             state["visits"] += 1
 
-        candidates = [rule_file.parent / rel_raw] + [
-            root / rel_raw for root in search_roots if root is not None
-        ]
+        if rel_raw == "~":
+            candidates = [Path.home()]
+        elif rel_raw.startswith("~/") or rel_raw.startswith("~\\"):
+            candidates = [Path.home() / rel_raw[2:]]
+        else:
+            candidates = [rule_file.parent / rel_raw] + [
+                root / rel_raw for root in search_roots if root is not None
+            ]
         matched_cand = False
         unreadable_cand = False
         for cand in candidates:
@@ -418,6 +421,15 @@ def _expand_rule_includes_impl(
                             inc_text = inc_text[:-1]
                 else:
                     inc_text = cand.read_text(encoding="utf-8", errors="ignore")
+                m_inc_fm = FRONTMATTER_BLOCK_RE.match(inc_text)
+                if m_inc_fm:
+                    inc_text = inc_text[m_inc_fm.end() :]
+                elif hit_input_limit and (
+                    inc_text == "---" or inc_text.startswith("---\n")
+                ):
+                    state["input_limit_exceeded"] = True
+                    matched_cand = True
+                    break
                 next_visited = set(next_base_visited)
                 next_visited.add(resolved)
                 expanded = _expand_rule_includes_impl(
@@ -542,12 +554,24 @@ def _matches_any_pattern(name, patterns):
     return False
 
 
-def _resolve_manifest_path(raw_path, manifest_file, fallback_root=None):
+def _resolve_manifest_path(
+    raw_path, manifest_file, fallback_root=None, discrepancies=None
+):
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None
     p_str = raw_path.strip()
-    if p_str.startswith("~/") or p_str == "~":
-        return Path(os.path.expanduser(p_str))
+    if p_str == "~" or p_str.startswith("~/") or p_str.startswith("~\\"):
+        if discrepancies is not None:
+            discrepancies.append(
+                {
+                    "type": "manifest_tilde_path_unsupported",
+                    "file": str(manifest_file),
+                    "path": p_str,
+                    "finding": f"{manifest_file.name} uses tilde path '{p_str}', which Antigravity discovery manifests do not expand.",
+                    "remediation": f"Replace '{p_str}' in {manifest_file.name} with an absolute path (or a path relative to the manifest root).",
+                }
+            )
+        return None
     p_obj = Path(p_str)
     if p_obj.is_absolute():
         return p_obj
@@ -601,6 +625,7 @@ def _collect_json_manifest_dirs(
     discrepancies=None,
     _state=None,
     max_visits=MAX_MANIFEST_VISITS,
+    exact_match=False,
 ):
     """Resolve customization directories declared in plugins.json (entries/inherits/include_only/exclude)."""
     if _state is None:
@@ -651,6 +676,7 @@ def _collect_json_manifest_dirs(
         str(fallback_root) if fallback_root is not None else "",
         tuple(marker_relpaths or ()),
         frozenset(active_visited),
+        bool(exact_match),
     )
     if cache_key in _state["cache"]:
         return list(_state["cache"][cache_key])
@@ -659,9 +685,27 @@ def _collect_json_manifest_dirs(
 
     try:
         data = json.loads(manifest_file.read_text(encoding="utf-8", errors="ignore"))
-    except Exception:
+    except Exception as exc:
+        if discrepancies is not None:
+            discrepancies.append(
+                {
+                    "type": "manifest_parse_error",
+                    "file": str(manifest_file),
+                    "finding": f"Could not parse {manifest_file.name}: {exc}",
+                    "remediation": f"Fix JSON syntax in {manifest_file.name}.",
+                }
+            )
         return []
     if not isinstance(data, dict):
+        if discrepancies is not None:
+            discrepancies.append(
+                {
+                    "type": "invalid_manifest_field",
+                    "file": str(manifest_file),
+                    "finding": f"{manifest_file.name} must contain a top-level JSON object.",
+                    "remediation": f"Update {manifest_file.name} to a JSON object with 'entries'/'inherits'.",
+                }
+            )
         return []
 
     prev_hit_cycle = _state.get("hit_cycle", False)
@@ -680,6 +724,15 @@ def _collect_json_manifest_dirs(
         if key not in seen_discovered:
             seen_discovered.add(key)
             discovered.append(dpath)
+
+    def _match_filter(name, pats):
+        if exact_match:
+            norm = (name or "").replace("\\", "/").strip("/")
+            return any(
+                isinstance(p, str) and p.replace("\\", "/").strip("/") == norm
+                for p in (pats or ())
+            )
+        return _matches_any_pattern(name, pats)
 
     def _validate_filter_field(obj, field_name, field_label=None):
         if field_name not in obj:
@@ -734,10 +787,27 @@ def _collect_json_manifest_dirs(
         )
         if not inc_valid or not exc_valid:
             continue
+        raw_inh_path = inh.get("path")
+        if not isinstance(raw_inh_path, str) or not raw_inh_path.strip():
+            _state["incomplete"] = True
+            if discrepancies is not None:
+                discrepancies.append(
+                    {
+                        "type": "invalid_manifest_field",
+                        "file": str(manifest_file),
+                        "finding": f"{manifest_file.name} inherits entry is missing required non-empty string 'path'.",
+                        "remediation": f"Provide a valid 'path' string for every object in 'inherits' in {manifest_file.name}.",
+                    }
+                )
+            continue
         inh_path = _resolve_manifest_path(
-            inh.get("path"), manifest_file, fallback_root=fallback_root
+            raw_inh_path,
+            manifest_file,
+            fallback_root=fallback_root,
+            discrepancies=discrepancies,
         )
         if inh_path is None:
+            _state["incomplete"] = True
             continue
         for child_dir in _collect_json_manifest_dirs(
             inh_path,
@@ -748,11 +818,12 @@ def _collect_json_manifest_dirs(
             discrepancies=discrepancies,
             _state=_state,
             max_visits=max_visits,
+            exact_match=exact_match,
         ):
             cname = child_dir.name
-            if inc_only and not _matches_any_pattern(cname, inc_only):
+            if inc_only and not _match_filter(cname, inc_only):
                 continue
-            if exc_list and _matches_any_pattern(cname, exc_list):
+            if exc_list and _match_filter(cname, exc_list):
                 continue
             _add_discovered(child_dir)
 
@@ -786,18 +857,21 @@ def _collect_json_manifest_dirs(
         if not inc_valid or not exc_valid:
             continue
         ent_raw = _resolve_manifest_path(
-            ent.get("path"), manifest_file, fallback_root=fallback_root
+            ent.get("path"),
+            manifest_file,
+            fallback_root=fallback_root,
+            discrepancies=discrepancies,
         )
         ent_dir = _normalize_manifest_entry_dir(ent_raw, marker_relpaths)
         if ent_dir is None or not ent_dir.exists() or not ent_dir.is_dir():
             continue
         if _has_customization_marker(ent_dir, marker_relpaths):
             ename = ent_dir.name
-            if inc_only and not _matches_any_pattern(ename, inc_only):
+            if inc_only and not _match_filter(ename, inc_only):
                 continue
-            if exc_list and _matches_any_pattern(ename, exc_list):
+            if exc_list and _match_filter(ename, exc_list):
                 continue
-            if top_exclude and _matches_any_pattern(ename, top_exclude):
+            if top_exclude and _match_filter(ename, top_exclude):
                 continue
             discovered.append(ent_dir)
             continue
@@ -823,11 +897,11 @@ def _collect_json_manifest_dirs(
                 if not child_dir.is_dir():
                     continue
                 cname = child_dir.name
-                if inc_only and not _matches_any_pattern(cname, flat_inc):
+                if inc_only and not _match_filter(cname, flat_inc):
                     continue
-                if exc_list and _matches_any_pattern(cname, exc_list):
+                if exc_list and _match_filter(cname, exc_list):
                     continue
-                if top_exclude and _matches_any_pattern(cname, top_exclude):
+                if top_exclude and _match_filter(cname, top_exclude):
                     continue
                 try:
                     rc = str(child_dir.resolve())
@@ -861,13 +935,12 @@ def _collect_json_manifest_dirs(
                     continue
                 cname = cand_dir.name
                 if exc_list and (
-                    _matches_any_pattern(rel_norm, exc_list)
-                    or _matches_any_pattern(cname, exc_list)
+                    _match_filter(rel_norm, exc_list) or _match_filter(cname, exc_list)
                 ):
                     continue
                 if top_exclude and (
-                    _matches_any_pattern(rel_norm, top_exclude)
-                    or _matches_any_pattern(cname, top_exclude)
+                    _match_filter(rel_norm, top_exclude)
+                    or _match_filter(cname, top_exclude)
                 ):
                     continue
                 rc = str(cand_resolved)
@@ -1226,9 +1299,25 @@ def _audit_mcp_config(mcp_path, binaries, discrepancies, plugin_root=None):
     """Audit mcp_config.json for unsupported legacy HTTP+SSE endpoints and missing Stdio binaries."""
     try:
         data = json.loads(mcp_path.read_text(encoding="utf-8", errors="ignore"))
-    except Exception:
+    except Exception as exc:
+        discrepancies.append(
+            {
+                "type": "mcp_config_parse_error",
+                "file": str(mcp_path),
+                "finding": f"Could not parse {mcp_path.name}: {exc}",
+                "remediation": f"Fix JSON syntax in {mcp_path.name}.",
+            }
+        )
         return
     if not isinstance(data, dict):
+        discrepancies.append(
+            {
+                "type": "mcp_config_parse_error",
+                "file": str(mcp_path),
+                "finding": f"{mcp_path.name} must contain a top-level JSON object.",
+                "remediation": f"Update {mcp_path.name} to a JSON object containing 'mcpServers'.",
+            }
+        )
         return
     servers = data.get("mcpServers")
     if not isinstance(servers, dict):
@@ -1603,10 +1692,27 @@ def _collect_md_manifest_entries(
         exc_list, ok2 = _validate_list(inh, "exclude", "inherits[].exclude")
         if not ok1 or not ok2:
             continue
+        raw_inh_path = inh.get("path")
+        if not isinstance(raw_inh_path, str) or not raw_inh_path.strip():
+            _state["incomplete"] = True
+            if discrepancies is not None:
+                discrepancies.append(
+                    {
+                        "type": "invalid_manifest_field",
+                        "file": str(manifest_file),
+                        "finding": f"{manifest_file.name} inherits entry is missing required non-empty string 'path'.",
+                        "remediation": f"Provide a valid 'path' string for every object in 'inherits' in {manifest_file.name}.",
+                    }
+                )
+            continue
         inh_path = _resolve_manifest_path(
-            inh.get("path"), manifest_file, fallback_root=fallback_root
+            raw_inh_path,
+            manifest_file,
+            fallback_root=fallback_root,
+            discrepancies=discrepancies,
         )
         if inh_path is None:
+            _state["incomplete"] = True
             continue
         child_entries, _ = _collect_md_manifest_entries(
             inh_path,
@@ -1641,10 +1747,40 @@ def _collect_md_manifest_entries(
         exc_list, ok2 = _validate_list(ent, "exclude", "entries[].exclude")
         if not ok1 or not ok2:
             continue
+        raw_ent_path = ent.get("path")
+        if not isinstance(raw_ent_path, str) or not raw_ent_path.strip():
+            _state["incomplete"] = True
+            if discrepancies is not None:
+                discrepancies.append(
+                    {
+                        "type": "invalid_manifest_field",
+                        "file": str(manifest_file),
+                        "finding": f"{manifest_file.name} entry is missing required non-empty string 'path'.",
+                        "remediation": f"Provide a valid 'path' string for every object in 'entries' in {manifest_file.name}.",
+                    }
+                )
+            continue
         ent_path = _resolve_manifest_path(
-            ent.get("path"), manifest_file, fallback_root=fallback_root
+            raw_ent_path,
+            manifest_file,
+            fallback_root=fallback_root,
+            discrepancies=discrepancies,
         )
-        if ent_path is None or not ent_path.exists():
+        if ent_path is None:
+            _state["incomplete"] = True
+            continue
+        if not ent_path.exists():
+            _state["incomplete"] = True
+            if discrepancies is not None:
+                discrepancies.append(
+                    {
+                        "type": "unresolved_manifest_path",
+                        "file": str(manifest_file),
+                        "path": raw_ent_path.strip(),
+                        "finding": f"{manifest_file.name} entry path '{raw_ent_path.strip()}' does not exist.",
+                        "remediation": f"Fix or remove missing entry path '{raw_ent_path.strip()}' in {manifest_file.name}.",
+                    }
+                )
             continue
         if ent_path.is_file() and ent_path.suffix.lower() == ".md":
             label = (
@@ -2059,19 +2195,23 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
     for ws_anc in workspace_chain:
         for dot in WORKSPACE_DOT_DIRS:
             hook_specs.append((ws_anc / dot / "hooks.json", False, False))
-    seen_hooks = set()
-    active_hook_files = []
+    merged_hooks = {}
     for hf, is_plug_hook, from_mp in hook_specs:
         if hf.exists() and hf.is_file():
             try:
                 rhf = str(hf.resolve())
             except OSError:
                 rhf = str(hf)
-            if rhf not in seen_hooks:
-                seen_hooks.add(rhf)
-                active_hook_files.append(hf)
-                sink = marketplace_notes if from_mp else discrepancies
-                _audit_hooks_file(hf, sink, is_plugin_hook=is_plug_hook)
+            if rhf not in merged_hooks:
+                merged_hooks[rhf] = [hf, is_plug_hook, from_mp]
+            else:
+                merged_hooks[rhf][1] = merged_hooks[rhf][1] or is_plug_hook
+                merged_hooks[rhf][2] = merged_hooks[rhf][2] and from_mp
+    active_hook_files = []
+    for hf, is_plug_hook, from_mp in merged_hooks.values():
+        active_hook_files.append(hf)
+        sink = marketplace_notes if from_mp else discrepancies
+        _audit_hooks_file(hf, sink, is_plugin_hook=is_plug_hook)
 
     # Audit MCP configs across global, enabled plugins, and workspace roots
     mcp_specs = [(config_root / "mcp_config.json", None, False)]
@@ -2080,17 +2220,22 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
     for ws_anc in workspace_chain:
         for dot in WORKSPACE_DOT_DIRS:
             mcp_specs.append((ws_anc / dot / "mcp_config.json", None, False))
-    seen_mcp = set()
+    merged_mcp = {}
     for mf, plug_root, from_mp in mcp_specs:
         if mf.exists() and mf.is_file():
             try:
                 rmf = str(mf.resolve())
             except OSError:
                 rmf = str(mf)
-            if rmf not in seen_mcp:
-                seen_mcp.add(rmf)
-                mcp_sink = marketplace_notes if from_mp else discrepancies
-                _audit_mcp_config(mf, binaries, mcp_sink, plugin_root=plug_root)
+            if rmf not in merged_mcp:
+                merged_mcp[rmf] = [mf, plug_root, from_mp]
+            else:
+                if merged_mcp[rmf][1] is None and plug_root is not None:
+                    merged_mcp[rmf][1] = plug_root
+                merged_mcp[rmf][2] = merged_mcp[rmf][2] and from_mp
+    for mf, plug_root, from_mp in merged_mcp.values():
+        mcp_sink = marketplace_notes if from_mp else discrepancies
+        _audit_mcp_config(mf, binaries, mcp_sink, plugin_root=plug_root)
 
     # Audit custom agent definitions (separating read-only Marketplace bundles from user/workspace/local agents)
     seen_agents = set()
@@ -2137,12 +2282,14 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
     if agent_top_excludes:
 
         def _agent_not_excluded(af_path):
-            lbl = (
-                af_path.parent.name
-                if af_path.name.lower() == "agent.md"
-                else af_path.name
-            )
-            return not _matches_md_item(lbl, agent_top_excludes)
+            if af_path.name.lower() == "agent.md":
+                labels = (
+                    af_path.parent.name,
+                    f"{af_path.parent.name}/{af_path.name}",
+                )
+            else:
+                labels = (af_path.name,)
+            return not _matches_md_labels(labels, agent_top_excludes)
 
         local_agent_files = [af for af in local_agent_files if _agent_not_excluded(af)]
         mp_agent_files = [af for af in mp_agent_files if _agent_not_excluded(af)]
@@ -2165,6 +2312,7 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
         fallback_root=config_root,
         marker_relpaths=("SKILL.md",),
         discrepancies=discrepancies,
+        exact_match=True,
     ):
         if (sdir / "SKILL.md").is_file():
             skill_md_entries.append((sdir / "SKILL.md", False))
@@ -2189,7 +2337,27 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                 cand_sroot.resolve().relative_to(pdir.resolve())
             except (OSError, ValueError, RuntimeError):
                 continue
+            if cand_sroot.is_symlink() and not cand_sroot.exists():
+                _check_broken_symlinks(
+                    [cand_sroot],
+                    [],
+                    marketplace_notes if from_mp else discrepancies,
+                )
+                continue
             if cand_sroot.exists() and cand_sroot.is_dir():
+                plugin_skill_candidates = []
+                try:
+                    for child in sorted(cand_sroot.iterdir()):
+                        plugin_skill_candidates.append(child)
+                        if child.exists() and child.is_dir():
+                            plugin_skill_candidates.append(child / "SKILL.md")
+                except OSError:
+                    pass
+                _check_broken_symlinks(
+                    plugin_skill_candidates,
+                    [],
+                    marketplace_notes if from_mp else discrepancies,
+                )
                 for smd in sorted(cand_sroot.glob("*/SKILL.md")):
                     skill_md_entries.append((smd, from_mp))
     for ws_anc in workspace_chain:
@@ -2203,6 +2371,7 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                 fallback_root=ws_roots[0] if ws_roots else ws_anc,
                 marker_relpaths=("SKILL.md",),
                 discrepancies=discrepancies,
+                exact_match=True,
             ):
                 if (sdir / "SKILL.md").is_file():
                     skill_md_entries.append((sdir / "SKILL.md", False))
@@ -2237,7 +2406,8 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
         return res_empty
 
     search_roots = [config_root, gemini_home] + ws_roots
-    combined_content = ""
+    local_combined_content = ""
+    mp_combined_content = ""
     total_rule_bytes = 0
     always_on_rule_bytes = 0
     conditional_rule_bytes = 0
@@ -2330,7 +2500,7 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
             if over_cap or expanded_bytes > RULE_FILE_BYTE_CAP:
                 if str(rf) not in incomplete_rule_files:
                     incomplete_rule_files.append(str(rf))
-                discrepancies.append(
+                rule_sink.append(
                     {
                         "type": "rule_file_over_24kb_cap",
                         "file": str(rf),
@@ -2341,7 +2511,7 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
             if visit_limit_exceeded:
                 if str(rf) not in incomplete_rule_files:
                     incomplete_rule_files.append(str(rf))
-                discrepancies.append(
+                rule_sink.append(
                     {
                         "type": "rule_include_expansion_limit_exceeded",
                         "file": str(rf),
@@ -2352,7 +2522,7 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
             if include_read_error:
                 if str(rf) not in incomplete_rule_files:
                     incomplete_rule_files.append(str(rf))
-                discrepancies.append(
+                rule_sink.append(
                     {
                         "type": "rule_file_read_error",
                         "file": str(rf),
@@ -2360,11 +2530,14 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                         "remediation": "Check file permissions and paths for included rule files.",
                     }
                 )
-            combined_content += "\n" + expanded_text
+            if from_mp:
+                mp_combined_content += "\n" + expanded_text
+            else:
+                local_combined_content += "\n" + expanded_text
         except Exception as exc:
             if str(rf) not in incomplete_rule_files:
                 incomplete_rule_files.append(str(rf))
-            discrepancies.append(
+            rule_sink.append(
                 {
                     "type": "rule_file_read_error",
                     "file": str(rf),
@@ -2384,9 +2557,19 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
         )
 
     # Check for 'gh CLI is not installed' false negative
-    if "gh cli is not installed" in combined_content.lower():
+    local_lower = local_combined_content.lower()
+    mp_lower = mp_combined_content.lower()
+    if (
+        "gh cli is not installed" in local_lower
+        or "gh cli is not installed" in mp_lower
+    ):
         if binaries.get("gh", {}).get("installed"):
-            discrepancies.append(
+            gh_sink = (
+                discrepancies
+                if "gh cli is not installed" in local_lower
+                else marketplace_notes
+            )
+            gh_sink.append(
                 {
                     "type": "false_negative",
                     "tool": "gh",
@@ -2414,11 +2597,20 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
         "go",
         "agy",
     ):
-        if f"`{tool_name}`" in combined_content or f" {tool_name} " in combined_content:
+        in_local = (
+            f"`{tool_name}`" in local_combined_content
+            or f" {tool_name} " in local_combined_content
+        )
+        in_mp = (
+            f"`{tool_name}`" in mp_combined_content
+            or f" {tool_name} " in mp_combined_content
+        )
+        if in_local or in_mp:
             if tool_name in binaries and not binaries.get(tool_name, {}).get(
                 "installed"
             ):
-                discrepancies.append(
+                bin_sink = discrepancies if in_local else marketplace_notes
+                bin_sink.append(
                     {
                         "type": "missing_required_binary",
                         "tool": tool_name,

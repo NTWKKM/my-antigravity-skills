@@ -15,7 +15,7 @@ Layer 1: Native Host Tools & Antigravity 2.0 Settings (Zero Token Cost)
 
 Layer 2: Deterministic Lifecycle Hooks (hooks.json — Zero Token Cost)
    ├── Use PreToolUse (matcher: "run_command") to hard-block ({"decision": "deny", "reason": "..."}) or rewrite ({"decision": "allow", "overwrite": {"CommandLine": "..."}}) recurring command anti-patterns.
-   ├── Use PostToolUse (matcher: "edit_file|write_file|replace_file_content|write_to_file") for automatic formatting/linting or overwriteResult output redaction instead of spending agent turns.
+   ├── Use PostToolUse (matcher: "edit_file|write_file|replace_file_content|write_to_file") for automatic formatting/linting instead of spending agent turns (only rely on PostToolUse overwriteResult for redaction on Antigravity builds where you have verified both the model-visible tool result and saved transcript honor it; the public hooks.md schema documents an empty {} response).
    └── Use SessionStart (not PreInvocation) for one-time startup context, since PreInvocation systemMessage steps persist across turns (use systemMessage.metadata.user_markdown for zero-model-token UI markdown, errorMessage + terminationBehavior: "terminate" for prompt blocks, and avoid deprecated ephemeralMessage). Check continuationActive in Stop hooks to avoid infinite continuation loops, and place native plugin hooks at <plugin_dir>/hooks.json using relative ./scripts/... paths (not literal ${PLUGIN_ROOT}).
 
 Layer 3: Global Rules & Skills (~/.gemini/config/GEMINI.md, AGENTS.md, rules/*.md & skills/)

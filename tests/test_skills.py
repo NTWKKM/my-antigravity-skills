@@ -1137,6 +1137,249 @@ class TestProbeEnvironment(unittest.TestCase):
             self.assertEqual(res["always_on_rule_bytes"], expected_always_on)
             self.assertGreaterEqual(res["conditional_rule_bytes"], 20000)
 
+    def test_dec_2026_probe_marketplace_rule_cap_tilde_include_and_manifest_tilde(self):
+        """Marketplace >24KB rules route to marketplace_plugin_notes; @[label](~/...) expands home & strips frontmatter; manifest ~/ paths are flagged."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+
+            # 1. Included file in ~/ with YAML frontmatter that must be stripped
+            shared_body = "Shared body line.\n"
+            shared_fm = (
+                "---\ntrigger: model_decision\ndescription: " + ("x" * 180) + "\n---\n"
+            )
+            (tmp_home / "shared_rule.md").write_text(
+                shared_fm + shared_body, encoding="utf-8"
+            )
+            gemini_md_text = "# Core\n@[Shared](~/shared_rule.md)\n"
+            (cfg_dir / "GEMINI.md").write_text(gemini_md_text, encoding="utf-8")
+
+            # 2. Read-only Marketplace plugin with >24KB rule
+            mp_plug = cfg_dir / "plugins" / "mp-big-rule"
+            (mp_plug / "rules").mkdir(parents=True)
+            (mp_plug / "plugin.json").write_text(
+                json.dumps({"name": "mp-big-rule"}), encoding="utf-8"
+            )
+            (mp_plug / "rules" / "huge.md").write_text(
+                "---\ntrigger: model_decision\ndescription: Huge rule\n---\n"
+                + ("a" * 25000),
+                encoding="utf-8",
+            )
+            (cfg_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "plugins": {
+                            "mp-big-rule": {
+                                "enabled": True,
+                                "installedFrom": {
+                                    "marketplace": "antigravity-plugins-official"
+                                },
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 3. Workspace manifests using unsupported ~/ paths
+            ws_root = tmp_path / "ws"
+            (ws_root / ".git").mkdir(parents=True)
+            (ws_root / ".agents").mkdir(parents=True)
+            (tmp_home / "tilde_rules").mkdir(parents=True)
+            (tmp_home / "tilde_rules" / "ignored.md").write_text(
+                "---\ntrigger: always_on\n---\n" + ("z" * 500), encoding="utf-8"
+            )
+            (ws_root / ".agents" / "rules.json").write_text(
+                json.dumps({"entries": [{"path": "~/tilde_rules"}]}),
+                encoding="utf-8",
+            )
+            (ws_root / ".agents" / "skills.json").write_text(
+                json.dumps({"entries": [{"path": "~/tilde_skills"}]}),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=str(ws_root)
+                )
+
+            discs = res["discrepancies"]
+            mp_notes = res.get("marketplace_plugin_notes", [])
+
+            # Marketplace >24KB rule must be in marketplace_plugin_notes, NOT discrepancies
+            self.assertFalse(
+                any(d.get("type") == "rule_file_over_24kb_cap" for d in discs)
+            )
+            self.assertTrue(
+                any(
+                    n.get("type") == "rule_file_over_24kb_cap"
+                    and Path(n.get("file", "")).resolve()
+                    == (mp_plug / "rules" / "huge.md").resolve()
+                    for n in mp_notes
+                )
+            )
+
+            # Manifest ~/ paths must emit manifest_tilde_path_unsupported and not load ~/tilde_rules
+            tilde_discs = [
+                d for d in discs if d.get("type") == "manifest_tilde_path_unsupported"
+            ]
+            self.assertEqual(len(tilde_discs), 2)
+            self.assertEqual(
+                {d.get("path") for d in tilde_discs},
+                {"~/tilde_rules", "~/tilde_skills"},
+            )
+
+            # ~/ include must expand via Path.home() and strip included YAML frontmatter
+            expected_always_on = len(f"# Core\n{shared_body}\n".encode("utf-8"))
+            self.assertEqual(res["always_on_rule_bytes"], expected_always_on)
+
+    def test_coderabbit_hardening_probe_and_audit_regressions(self):
+        """Regression tests for CodeRabbit review findings across probe_environment.py and audit_trajectories.py."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            (cfg_dir / "rules").mkdir(parents=True)
+            (cfg_dir / "agents").mkdir(parents=True)
+
+            # 1. YAML mapping globs: {src: "*.py"} must be rejected as non-string
+            (cfg_dir / "GEMINI.md").write_text("# Core\n", encoding="utf-8")
+            (cfg_dir / "rules" / "map_glob.md").write_text(
+                '---\ntrigger: glob\nglobs: {src: "*.py"}\n---\nBody.\n',
+                encoding="utf-8",
+            )
+
+            # 2. Marketplace-only missing binary reference must go to marketplace_plugin_notes, NOT discrepancies
+            mp_plug = cfg_dir / "plugins" / "mp-jq"
+            (mp_plug / "rules").mkdir(parents=True)
+            (mp_plug / "plugin.json").write_text('{"name": "mp-jq"}', encoding="utf-8")
+            (mp_plug / "rules" / "jq_rule.md").write_text(
+                "---\ntrigger: model_decision\ndescription: uses jq\n---\nUse `jq` for JSON.\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "plugins": {
+                            "mp-jq": {
+                                "enabled": True,
+                                "installedFrom": {
+                                    "marketplace": "antigravity-plugins-official"
+                                },
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 3. Malformed workspace mcp_config.json, malformed skills.json, missing path in rules.json
+            ws_a = tmp_path / "ws_a"
+            (ws_a / ".git").mkdir(parents=True)
+            (ws_a / ".agents").mkdir(parents=True)
+            (ws_a / ".agents" / "mcp_config.json").write_text(
+                "{bad json", encoding="utf-8"
+            )
+            (ws_a / ".agents" / "skills.json").write_text("{bad json", encoding="utf-8")
+            (ws_a / ".agents" / "rules.json").write_text(
+                json.dumps({"entries": [{}]}), encoding="utf-8"
+            )
+
+            # 4. Partial YAML frontmatter truncated by max_input_bytes must NOT trigger rule_file_over_24kb_cap
+            huge_fm = "---\ndescription: " + ("x" * 30000) + "\n---\nTiny body.\n"
+            inc_file = tmp_home / "huge_fm.md"
+            inc_file.write_text(huge_fm, encoding="utf-8")
+            _, over_cap, visit_lim, _ = probe_environment._expand_rule_includes(
+                "@[Inc](~/huge_fm.md)",
+                cfg_dir / "GEMINI.md",
+                [cfg_dir],
+                max_bytes=24000,
+                max_input_bytes=1000,
+                return_status=True,
+            )
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                _, over_cap, visit_lim, _ = probe_environment._expand_rule_includes(
+                    "@[Inc](~/huge_fm.md)",
+                    cfg_dir / "GEMINI.md",
+                    [cfg_dir],
+                    max_bytes=24000,
+                    max_input_bytes=1000,
+                    return_status=True,
+                )
+            self.assertFalse(over_cap)
+            self.assertTrue(visit_lim)
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies(
+                    {"jq": {"installed": False}}, workspace_dir=str(ws_a)
+                )
+
+            discs = res["discrepancies"]
+            disc_types = {d["type"] for d in discs}
+            mp_notes = res.get("marketplace_plugin_notes", [])
+            self.assertIn("invalid_modular_rule_frontmatter", disc_types)
+            self.assertIn("mcp_config_parse_error", disc_types)
+            self.assertIn("manifest_parse_error", disc_types)
+            self.assertIn("invalid_manifest_field", disc_types)
+            self.assertTrue(res["rule_totals_incomplete"])
+            self.assertFalse(
+                any(
+                    d.get("type") == "missing_required_binary" and d.get("tool") == "jq"
+                    for d in discs
+                )
+            )
+            self.assertTrue(
+                any(
+                    n.get("type") == "missing_required_binary" and n.get("tool") == "jq"
+                    for n in mp_notes
+                )
+            )
+
+            # 5. Multi-workspace agent override must NOT credit plugin in ws_a, while ws_b still credits plugin
+            p_rev = cfg_dir / "plugins" / "rev-plug"
+            (p_rev / "agents").mkdir(parents=True)
+            (p_rev / "plugin.json").write_text('{"name": "rev-plug"}', encoding="utf-8")
+            (p_rev / "agents" / "reviewer.md").write_text(
+                "---\nname: reviewer\ndescription: p\n---\n", encoding="utf-8"
+            )
+            (ws_a / ".agents" / "agents" / "reviewer").mkdir(parents=True)
+            (ws_a / ".agents" / "agents" / "reviewer" / "agent.md").write_text(
+                "---\nname: reviewer\ndescription: ws_a override\n---\n",
+                encoding="utf-8",
+            )
+            ws_b = tmp_path / "ws_b"
+            (ws_b / ".git").mkdir(parents=True)
+            (ws_b / ".agents").mkdir(parents=True)
+            # Malformed agents.json in ws_b must propagate inventory_incomplete into customization_usage
+            (ws_b / ".agents" / "agents.json").write_text(
+                json.dumps({"entries": [{"path": "~/tilde_agents"}]}),
+                encoding="utf-8",
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir, workspace_dirs=[ws_a, ws_b]
+            )
+            self.assertTrue(inst["inventory_incomplete"])
+            convs = [
+                {
+                    "id": "conv-a",
+                    "repo_path": str(ws_a),
+                    "customization_events": [("agents", "reviewer", "agent")],
+                },
+                {
+                    "id": "conv-b",
+                    "repo_path": str(ws_b),
+                    "customization_events": [("agents", "reviewer", "agent")],
+                },
+            ]
+            usage = audit_trajectories.aggregate_customization_usage(convs, inst)
+            self.assertTrue(usage.get("inventory_incomplete"))
+            self.assertEqual(usage["agents"]["reviewer"]["total"], 2)
+            # Only conv-b (not overridden in ws_a) should credit rev-plug
+            self.assertEqual(usage["plugins"]["rev-plug"]["agent"], 1)
+
     def test_dec_2026_probe_broken_symlinks_isolated(self):
         """Broken customization symlinks (including dangling skills/<name>/SKILL.md) are detected cleanly with permission-aware skip on Windows."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -3675,9 +3918,9 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 3. skills.json with inherits + entries + include_only + exclude
+            # 3. skills.json with inherits + entries + include_only + exclude (exact literal match, wildcards unsupported)
             shared_skills = tmp_path / "shared_skills"
-            for sname in ("keep-skill", "skip-skill", "exp-alpha"):
+            for sname in ("keep-skill", "skip-skill", "exp-alpha", "drop-exact"):
                 (shared_skills / sname).mkdir(parents=True)
                 (shared_skills / sname / "SKILL.md").write_text(
                     f"---\nname: {sname}\ndescription: d\n---\n", encoding="utf-8"
@@ -3689,8 +3932,12 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                         "entries": [
                             {
                                 "path": str(shared_skills),
-                                "include_only": ["keep-skill", "exp-alpha"],
-                                "exclude": ["exp-*"],
+                                "include_only": [
+                                    "keep-skill",
+                                    "exp-alpha",
+                                    "drop-exact",
+                                ],
+                                "exclude": ["exp-*", "drop-exact"],
                             }
                         ]
                     }
@@ -3737,7 +3984,8 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             self.assertNotIn("bundled-helper", inst["skill_to_plugin"])
             self.assertIn("keep-skill", inst["skills"])
             self.assertNotIn("skip-skill", inst["skills"])
-            self.assertNotIn("exp-alpha", inst["skills"])
+            self.assertIn("exp-alpha", inst["skills"])
+            self.assertNotIn("drop-exact", inst["skills"])
             self.assertIn("ws-only-skill", inst["skills"])
             self.assertTrue(inst["skills"]["agy-customizations"]["enabled"])
             self.assertTrue(inst["skills"]["agy-customizations"].get("builtin"))
@@ -5310,7 +5558,7 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                             "id": "c1",
                             "name": "run_command",
                             "args": {
-                                "CommandLine": f"python3 {dot_agents_only / 'scripts' / 'run.py'}"
+                                "CommandLine": f'python3 "{dot_agents_only / "scripts" / "run.py"}"'
                             },
                         },
                         {
