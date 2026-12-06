@@ -1160,6 +1160,172 @@ def _collect_json_manifest_dirs(
     return discovered
 
 
+def _iter_agent_names_from_dir(adir):
+    """Yield custom agent names from adir/*.md and adir/*/agent.md."""
+    if not adir.exists() or not adir.is_dir():
+        return
+    for af in sorted(adir.glob("*.md")):
+        if af.is_file():
+            yield af.stem
+    for sub in sorted(adir.iterdir()):
+        if sub.is_dir() and (sub / "agent.md").is_file():
+            yield sub.name
+
+
+def _matches_agent_manifest_item(rel_or_name, patterns):
+    norm = rel_or_name.replace("\\", "/").strip("/")
+    cands = {norm}
+    if norm.lower().endswith(".md"):
+        cands.add(norm[:-3])
+    base = Path(norm).name
+    cands.add(base)
+    if base.lower().endswith(".md"):
+        cands.add(base[:-3])
+    return any(_matches_any_pattern(c, patterns) for c in cands if c)
+
+
+def _collect_agent_names_from_manifest(
+    manifest_file, fallback_root=None, _visited=None, _depth=0
+):
+    """Resolve custom agent names declared in agents.json (entries/inherits/include_only/exclude)."""
+    if _depth > 8 or not manifest_file.exists() or not manifest_file.is_file():
+        return []
+    visited = set(_visited or ())
+    try:
+        rm = str(manifest_file.resolve())
+    except OSError:
+        rm = str(manifest_file)
+    if rm in visited:
+        return []
+    visited.add(rm)
+
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+
+    def _str_list(obj, key):
+        val = obj.get(key)
+        if isinstance(val, list) and all(isinstance(x, str) for x in val):
+            return val
+        return None if key in obj else []
+
+    top_exc = _str_list(data, "exclude") or []
+    names = []
+    seen = set()
+
+    def _add(aname):
+        if aname and aname not in seen:
+            seen.add(aname)
+            names.append(aname)
+
+    for inh in data.get("inherits") if isinstance(data.get("inherits"), list) else []:
+        if not isinstance(inh, dict):
+            continue
+        inc = _str_list(inh, "include_only")
+        exc = _str_list(inh, "exclude")
+        if inc is None or exc is None:
+            continue
+        inh_path = _resolve_manifest_path(
+            inh.get("path"), manifest_file, fallback_root=fallback_root
+        )
+        if inh_path is None:
+            continue
+        for cname in _collect_agent_names_from_manifest(
+            inh_path, fallback_root=fallback_root, _visited=visited, _depth=_depth + 1
+        ):
+            if inc and not _matches_agent_manifest_item(cname, inc):
+                continue
+            if exc and _matches_agent_manifest_item(cname, exc):
+                continue
+            if top_exc and _matches_agent_manifest_item(cname, top_exc):
+                continue
+            _add(cname)
+
+    for ent in data.get("entries") if isinstance(data.get("entries"), list) else []:
+        if not isinstance(ent, dict):
+            continue
+        inc = _str_list(ent, "include_only")
+        exc = _str_list(ent, "exclude")
+        if inc is None or exc is None:
+            continue
+        ent_path = _resolve_manifest_path(
+            ent.get("path"), manifest_file, fallback_root=fallback_root
+        )
+        if ent_path is None or not ent_path.exists():
+            continue
+        if ent_path.is_file() and ent_path.suffix.lower() == ".md":
+            aname = (
+                ent_path.parent.name
+                if ent_path.name.lower() == "agent.md"
+                else ent_path.stem
+            )
+            if (
+                (not inc or _matches_agent_manifest_item(aname, inc))
+                and not (exc and _matches_agent_manifest_item(aname, exc))
+                and not (top_exc and _matches_agent_manifest_item(aname, top_exc))
+            ):
+                _add(aname)
+            continue
+        if not ent_path.is_dir():
+            continue
+        if (ent_path / "agent.md").is_file():
+            aname = ent_path.name
+            if (
+                (not inc or _matches_agent_manifest_item(aname, inc))
+                and not (exc and _matches_agent_manifest_item(aname, exc))
+                and not (top_exc and _matches_agent_manifest_item(aname, top_exc))
+            ):
+                _add(aname)
+            continue
+
+        nested_inc = [p for p in inc if "/" in p or "\\" in p]
+        flat_inc = [p for p in inc if "/" not in p and "\\" not in p]
+        if not inc or flat_inc:
+            for aname in _iter_agent_names_from_dir(ent_path):
+                if inc and not _matches_agent_manifest_item(aname, flat_inc):
+                    continue
+                if exc and _matches_agent_manifest_item(aname, exc):
+                    continue
+                if top_exc and _matches_agent_manifest_item(aname, top_exc):
+                    continue
+                _add(aname)
+        if nested_inc:
+            try:
+                ent_res = ent_path.resolve()
+            except OSError:
+                ent_res = ent_path
+            for rel_pat in nested_inc:
+                rel_norm = rel_pat.replace("\\", "/").strip("/")
+                if not rel_norm:
+                    continue
+                cand = ent_path / rel_norm
+                if not cand.exists() and not rel_norm.lower().endswith(".md"):
+                    cand_md = ent_path / f"{rel_norm}.md"
+                    if cand_md.exists():
+                        cand = cand_md
+                if cand.is_dir() and (cand / "agent.md").is_file():
+                    cand = cand / "agent.md"
+                try:
+                    cand.resolve().relative_to(ent_res)
+                except (OSError, ValueError):
+                    continue
+                if not cand.is_file() or cand.suffix.lower() != ".md":
+                    continue
+                aname = (
+                    cand.parent.name if cand.name.lower() == "agent.md" else cand.stem
+                )
+                if exc and _matches_agent_manifest_item(rel_norm, exc):
+                    continue
+                if top_exc and _matches_agent_manifest_item(rel_norm, top_exc):
+                    continue
+                _add(aname)
+
+    return names
+
+
 def discover_installed_customizations(
     config_dir=None, antigravity_dir=None, workspace_dirs=None
 ):
@@ -1341,38 +1507,54 @@ def discover_installed_customizations(
             except Exception:
                 pass
 
-        # Discover plugin-bundled skills using plugin-qualified names (p:foo) to avoid colliding with standalone skills
-        p_skills_dir = pdir / "skills"
-        if p_skills_dir.exists() and p_skills_dir.is_dir():
-            for smd in sorted(p_skills_dir.glob("*/SKILL.md")):
-                qname = f"{pname}:{smd.parent.name}"
-                skill_to_plugin[qname] = pname
-                _register_skill_path(smd.parent, qname, overwrite=True)
-                if qname not in skills:
-                    skills[qname] = {"enabled": p_enabled}
+        # Discover plugin-bundled skills using plugin-qualified names (p:foo) across skills/ and plugin.json extra "skills" dirs
+        extra_pskill_dirs = []
+        raw_pskills = pj_data.get("skills")
+        if isinstance(raw_pskills, str) and raw_pskills.strip():
+            extra_pskill_dirs.append(raw_pskills.strip())
+        elif isinstance(raw_pskills, list):
+            extra_pskill_dirs.extend(
+                s.strip() for s in raw_pskills if isinstance(s, str) and s.strip()
+            )
+        for rel_sdir in ["skills"] + extra_pskill_dirs:
+            p_skills_dir = pdir / rel_sdir
+            try:
+                p_skills_dir.resolve().relative_to(pdir.resolve())
+            except (OSError, ValueError):
+                continue
+            if p_skills_dir.exists() and p_skills_dir.is_dir():
+                for smd in sorted(p_skills_dir.glob("*/SKILL.md")):
+                    qname = f"{pname}:{smd.parent.name}"
+                    skill_to_plugin[qname] = pname
+                    _register_skill_path(smd.parent, qname, overwrite=True)
+                    if qname not in skills:
+                        skills[qname] = {"enabled": p_enabled}
 
-        # Discover plugin-bundled agents
-        p_agents_dir = pdir / "agents"
-        if p_agents_dir.exists() and p_agents_dir.is_dir():
-            for af in sorted(p_agents_dir.glob("*.md")):
-                aname = af.stem
-                agent_to_plugin[aname] = pname
-                if aname not in agents:
-                    agents[aname] = {"enabled": p_enabled}
+        # Discover plugin-bundled agents (agents/*.md and agents/*/agent.md)
+        for aname in _iter_agent_names_from_dir(pdir / "agents"):
+            agent_to_plugin[aname] = pname
+            if aname not in agents:
+                agents[aname] = {"enabled": p_enabled}
 
-    mcp_json = cfg_dir / "mcp_config.json"
-    if mcp_json.exists():
-        try:
-            mdata = json.loads(mcp_json.read_text(encoding="utf-8", errors="ignore"))
-            for sname, scfg in (mdata.get("mcpServers") or {}).items():
-                enabled = (
-                    not bool(scfg.get("disabled", False))
-                    if isinstance(scfg, dict)
-                    else True
+    mcp_config_candidates = [cfg_dir / "mcp_config.json"]
+    for ws_root in ws_roots:
+        for dot in WORKSPACE_DOT_DIRS:
+            mcp_config_candidates.append(ws_root / dot / "mcp_config.json")
+    for mcp_json in mcp_config_candidates:
+        if mcp_json.exists() and mcp_json.is_file():
+            try:
+                mdata = json.loads(
+                    mcp_json.read_text(encoding="utf-8", errors="ignore")
                 )
-                global_mcp_entries[sname] = enabled
-        except Exception:
-            pass
+                for sname, scfg in (mdata.get("mcpServers") or {}).items():
+                    enabled = (
+                        not bool(scfg.get("disabled", False))
+                        if isinstance(scfg, dict)
+                        else True
+                    )
+                    global_mcp_entries[sname] = enabled
+            except Exception:
+                pass
 
     mcp_name_counts = defaultdict(int)
     mcp_alias_counts = defaultdict(int)
@@ -1420,11 +1602,58 @@ def discover_installed_customizations(
             mcp_to_plugin[alias] = pname
             mcp_alias_to_server[alias] = canonical
 
+    if config_dir is None:
+        gemini_root = Path.home() / ".gemini"
+        home_root = Path.home()
+    elif cfg_dir.name == "config" and cfg_dir.parent.name == ".gemini":
+        gemini_root = cfg_dir.parent
+        home_root = gemini_root.parent
+    else:
+        gemini_root = None
+        home_root = None
+
+    # Precedence order (highest to lowest): CLI global/shared -> Workspace -> ~/.gemini/config -> ~/.agents/skills -> Builtin
+    if gemini_root is not None:
+        for cli_sroot in (
+            gemini_root / "antigravity-cli" / "skills",
+            gemini_root / "skills",
+        ):
+            if cli_sroot.exists() and cli_sroot.is_dir():
+                for smd in sorted(cli_sroot.glob("*/SKILL.md")):
+                    sname = smd.parent.name
+                    skills.setdefault(sname, {"enabled": True})
+                    _register_skill_path(smd.parent, sname)
+
+    for ws_root in ws_roots:
+        for dot in WORKSPACE_DOT_DIRS:
+            ws_sdir = ws_root / dot / "skills"
+            if ws_sdir.exists() and ws_sdir.is_dir():
+                for smd in sorted(ws_sdir.glob("*/SKILL.md")):
+                    sname = smd.parent.name
+                    skills.setdefault(sname, {"enabled": True})
+                    _register_skill_path(smd.parent, sname)
+            for manifest_skill_dir in _collect_json_manifest_dirs(
+                ws_root / dot / "skills.json",
+                fallback_root=ws_root,
+                marker_relpaths=("SKILL.md",),
+            ):
+                if (manifest_skill_dir / "SKILL.md").exists():
+                    sname = manifest_skill_dir.name
+                    skills.setdefault(sname, {"enabled": True})
+                    _register_skill_path(manifest_skill_dir, sname)
+            for aname in _iter_agent_names_from_dir(ws_root / dot / "agents"):
+                agents.setdefault(aname, {"enabled": True})
+            for aname in _collect_agent_names_from_manifest(
+                ws_root / dot / "agents.json", fallback_root=ws_root
+            ):
+                agents.setdefault(aname, {"enabled": True})
+
     skills_dir = cfg_dir / "skills"
     if skills_dir.exists() and skills_dir.is_dir():
         for smd in sorted(skills_dir.glob("*/SKILL.md")):
             sname = smd.parent.name
-            skills[sname] = {"enabled": True}
+            skills.setdefault(sname, {"enabled": True})
+            _register_skill_path(smd.parent, sname)
 
     for manifest_skill_dir in _collect_json_manifest_dirs(
         cfg_dir / "skills.json",
@@ -1433,28 +1662,16 @@ def discover_installed_customizations(
     ):
         if (manifest_skill_dir / "SKILL.md").exists():
             sname = manifest_skill_dir.name
-            skills[sname] = {"enabled": True}
+            skills.setdefault(sname, {"enabled": True})
             _register_skill_path(manifest_skill_dir, sname)
 
-    for ws_root in ws_roots:
-        for dot in WORKSPACE_DOT_DIRS:
-            ws_sdir = ws_root / dot / "skills"
-            if ws_sdir.exists() and ws_sdir.is_dir():
-                for smd in sorted(ws_sdir.glob("*/SKILL.md")):
-                    skills[smd.parent.name] = {"enabled": True}
-            for manifest_skill_dir in _collect_json_manifest_dirs(
-                ws_root / dot / "skills.json",
-                fallback_root=ws_root,
-                marker_relpaths=("SKILL.md",),
-            ):
-                if (manifest_skill_dir / "SKILL.md").exists():
-                    sname = manifest_skill_dir.name
-                    skills[sname] = {"enabled": True}
-                    _register_skill_path(manifest_skill_dir, sname)
-            ws_adir = ws_root / dot / "agents"
-            if ws_adir.exists() and ws_adir.is_dir():
-                for af in sorted(ws_adir.glob("*.md")):
-                    agents.setdefault(af.stem, {"enabled": True})
+    if home_root is not None:
+        dot_agents_skills = home_root / ".agents" / "skills"
+        if dot_agents_skills.exists() and dot_agents_skills.is_dir():
+            for smd in sorted(dot_agents_skills.glob("*/SKILL.md")):
+                sname = smd.parent.name
+                skills.setdefault(sname, {"enabled": True})
+                _register_skill_path(smd.parent, sname)
 
     # Builtin skills discovery (when antigravity_dir is provided or running non-mocked default config)
     ag_root = (
@@ -1469,10 +1686,12 @@ def discover_installed_customizations(
                 sname = smd.parent.name
                 skills.setdefault(sname, {"enabled": True, "builtin": True})
 
-    agents_dir = cfg_dir / "agents"
-    if agents_dir.exists() and agents_dir.is_dir():
-        for af in sorted(agents_dir.glob("*.md")):
-            agents[af.stem] = {"enabled": True}
+    for aname in _iter_agent_names_from_dir(cfg_dir / "agents"):
+        agents[aname] = {"enabled": True}
+    for aname in _collect_agent_names_from_manifest(
+        cfg_dir / "agents.json", fallback_root=cfg_dir
+    ):
+        agents[aname] = {"enabled": True}
 
     return {
         "plugins": plugins,

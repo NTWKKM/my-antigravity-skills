@@ -15,15 +15,15 @@ Layer 1: Native Host Tools & Antigravity 2.0 Settings (Zero Token Cost)
 
 Layer 2: Deterministic Lifecycle Hooks (hooks.json — Zero Token Cost)
    ├── Use PreToolUse (matcher: "run_command") to hard-block ({"decision": "deny", "reason": "..."}) or rewrite ({"decision": "allow", "overwrite": {"CommandLine": "..."}}) recurring command anti-patterns.
-   ├── Use PostToolUse (matcher: "edit_file|write_file|replace_file_content|write_to_file") for automatic formatting/linting instead of spending agent turns.
-   └── Use SessionStart (not PreInvocation) for one-time startup context, since PreInvocation systemMessage steps persist across turns (and ephemeralMessage is deprecated). Place native plugin hooks at <plugin_dir>/hooks.json.
+   ├── Use PostToolUse (matcher: "edit_file|write_file|replace_file_content|write_to_file") for automatic formatting/linting or overwriteResult output redaction instead of spending agent turns.
+   └── Use SessionStart (not PreInvocation) for one-time startup context, since PreInvocation systemMessage steps persist across turns (use systemMessage.metadata.user_markdown for zero-model-token UI markdown, errorMessage + terminationBehavior: "terminate" for prompt blocks, and avoid deprecated ephemeralMessage). Check continuationActive in Stop hooks to avoid infinite continuation loops, and place native plugin hooks at <plugin_dir>/hooks.json using relative ./scripts/... paths (not literal ${PLUGIN_ROOT}).
 
-Layer 3: Global Rules (~/.gemini/config/GEMINI.md, AGENTS.md & rules/*.md)
-   ├── Enforce cross-project behavioral invariants (Heredoc/File-First Execution SOP, bounded read_file, surgical edit_file).
-   └── Budget Guardrail: Each rule file is hard-capped at 24,000 bytes (after @[label](path) include expansion) and always-on rules share a 20,000-token defaultRulesBudget. Disclose domain rules in rules/*.md with 'trigger: model_decision' (standalone GEMINI.md/AGENTS.md do not support frontmatter).
+Layer 3: Global Rules & Skills (~/.gemini/config/GEMINI.md, AGENTS.md, rules/*.md & skills/)
+   ├── Enforce cross-project behavioral invariants (Heredoc/File-First Execution SOP, bounded read_file, surgical edit_file) and propose global edits via a learning_proposal.md review gate (/learn).
+   └── Budget & Frontmatter Guardrails: Each rule file and SKILL.md Markdown body is capped at 24,000 bytes (after @[label](path) include expansion for rules), and always-on rules share a 20,000-token defaultRulesBudget (separate from the 20,000-token customization budget for skills, custom agents, and MCP tools). Every modular rules/*.md file (except rules/AGENTS.md or GEMINI.md) requires lowercase 'trigger: always_on | model_decision | glob | manual' with comma-separated globs; standalone GEMINI.md/AGENTS.md recognize only optional description/summary frontmatter.
 
 Layer 4: Workspace Customizations (<repo_root>/AGENTS.md & .agents/)
-   └── Deploy project-specific invariants (PYTHONPATH, package manager, solution file, port hygiene, test targets, .agents/skills.json, .agents/plugins.json, .agents/hooks.json) locally.
+   └── Deploy project-specific invariants (PYTHONPATH, package manager, solution file, port hygiene, test targets, .agents/skills.json, .agents/rules.json, .agents/agents.json, .agents/plugins.json, .agents/mcp_config.json, .agents/hooks.json) locally, using exact names or relative paths in manifest include_only/exclude lists.
 ```
 
 ---
@@ -79,8 +79,8 @@ Layer 4: Workspace Customizations (<repo_root>/AGENTS.md & .agents/)
 - **Root Cause:** Polling background commands instead of relying on Antigravity 2.0 reactive wakeup; injecting static reminders via `PreInvocation` `systemMessage` (which persists in conversation history across turns); placing `hooks.json` inside `<plugin_dir>/hooks/hooks.json` in a native plugin; or redeclaring built-in tools (`read_file`, `edit_file`, `write_file`, `run_command`) in custom `agents/*.md` frontmatter.
 - **Remediation:**
   - **Reactive Async Execution:** Set `NotificationTimeoutSeconds` on non-daemon background `run_command` calls (`IsDaemon: false`), use `schedule` for timers/cron, and end the turn rather than polling `manage_task(Action="status")`.
-  - **Lifecycle Hook Hygiene:** Move one-time session context from `PreInvocation` to `SessionStart`, replace deprecated `ephemeralMessage` with nested `{"systemMessage": {"systemMessage": "..."}}`, and place native plugin hooks at `<plugin_dir>/hooks.json`.
-  - **Custom Agent & MCP Hygiene:** Remove built-in tool names from custom `agents/*.md` `tools:` lists (use capability flags instead), and point remote `mcp_config.json` servers to Streamable HTTP endpoints (`/mcp`) rather than unsupported legacy `/sse` endpoints.
+  - **Lifecycle Hook Hygiene:** Move one-time session context from `PreInvocation` to `SessionStart`, replace deprecated `ephemeralMessage` with nested `{"systemMessage": {"systemMessage": "..."}}` (or `metadata.user_markdown` when rendering UI-only Markdown without model token cost), inspect `continuationActive` inside `Stop` hooks before returning `"decision": "continue"`, and place native plugin hooks at `<plugin_dir>/hooks.json` using relative `./scripts/...` command paths (`PLUGIN_ROOT` and `PLUGIN_DATA` are exported as shell env vars, not template-expanded in hook `command` strings).
+  - **Custom Agent & MCP Hygiene:** Remove built-in tool names from user/workspace/local custom `agents/*.md` and `agents/<name>/agent.md` `tools:` lists when Cortex capability flags already provide them (note: read-only Marketplace bundles recorded under `installedFrom.marketplace` in `config.json` are surfaced separately in `marketplace_plugin_notes`), and point remote global/plugin/workspace `mcp_config.json` servers to Streamable HTTP endpoints (`url` / `serverUrl` at `/mcp`) rather than unsupported legacy `/sse`, `sseUrl`, or `httpUrl` fields.
 
 ### Archetype 8: Context Magnification & Token Cost Inefficiency
 - **Symptoms:** High token burn across long conversations, slow response latency, context reaching P90 (>240k tokens).
