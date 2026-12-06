@@ -944,6 +944,7 @@ def _collect_json_manifest_dirs(
     max_visits=MAX_MANIFEST_VISITS,
     exact_match=False,
     return_details=False,
+    _return_records=False,
 ):
     """Resolve child customization directories declared in skills.json or plugins.json."""
     if _state is None:
@@ -952,11 +953,13 @@ def _collect_json_manifest_dirs(
             "max_visits": max_visits,
             "budget_exceeded": False,
             "cache": {},
-            "rel_labels": {},
             "incomplete": False,
         }
 
-    def _ret(dirs_val, top_exc_val=()):
+    def _ret(recs_val, top_exc_val=()):
+        if _return_records:
+            return recs_val
+        dirs_val = [d for d, _lbls in recs_val]
         if return_details:
             return dirs_val, list(top_exc_val), bool(_state.get("incomplete"))
         return dirs_val
@@ -1013,16 +1016,21 @@ def _collect_json_manifest_dirs(
     _state["hit_cycle"] = False
     _state["hit_depth_limit"] = False
     discovered = []
-    seen_discovered = set()
+    seen_discovered = {}
 
-    def _add_discovered(dpath):
+    def _add_discovered(dpath, labels=None):
         try:
             rd = str(dpath.resolve())
         except OSError:
             rd = str(dpath)
+        lbls = tuple(dict.fromkeys(labels if labels else (dpath.name,)))
         if rd not in seen_discovered:
-            seen_discovered.add(rd)
-            discovered.append(dpath)
+            seen_discovered[rd] = len(discovered)
+            discovered.append((dpath, lbls))
+        else:
+            idx = seen_discovered[rd]
+            prev_d, prev_lbls = discovered[idx]
+            discovered[idx] = (prev_d, tuple(dict.fromkeys(prev_lbls + lbls)))
 
     def _match_filter(name, pats):
         if exact_match:
@@ -1042,6 +1050,7 @@ def _collect_json_manifest_dirs(
         _state["incomplete"] = True
         return [], False
 
+    top_exclude, _ = _validate_filter_list(data, "exclude")
     raw_inherits = data.get("inherits")
     if "inherits" in data and not isinstance(raw_inherits, list):
         _state["incomplete"] = True
@@ -1064,7 +1073,7 @@ def _collect_json_manifest_dirs(
         if inh_path is None:
             _state["incomplete"] = True
             continue
-        for child_dir in _collect_json_manifest_dirs(
+        for child_dir, child_labels in _collect_json_manifest_dirs(
             inh_path,
             fallback_root=fallback_root,
             marker_relpaths=marker_relpaths,
@@ -1073,24 +1082,20 @@ def _collect_json_manifest_dirs(
             _state=_state,
             max_visits=max_visits,
             exact_match=exact_match,
+            _return_records=True,
         ):
-            cname = child_dir.name
-            try:
-                child_res = str(child_dir.resolve())
-            except OSError:
-                child_res = str(child_dir)
-            child_labels = (cname,) + tuple(
-                _state.setdefault("rel_labels", {}).get(child_res, ())
-            )
             if inc_only and not any(
                 _match_filter(lbl, inc_only) for lbl in child_labels
             ):
                 continue
             if exc_list and any(_match_filter(lbl, exc_list) for lbl in child_labels):
                 continue
-            _add_discovered(child_dir)
+            if top_exclude and any(
+                _match_filter(lbl, top_exclude) for lbl in child_labels
+            ):
+                continue
+            _add_discovered(child_dir, child_labels)
 
-    top_exclude, _ = _validate_filter_list(data, "exclude")
     raw_entries = data.get("entries")
     if "entries" in data and not isinstance(raw_entries, list):
         _state["incomplete"] = True
@@ -1123,7 +1128,7 @@ def _collect_json_manifest_dirs(
                 continue
             if top_exclude and _match_filter(ename, top_exclude):
                 continue
-            discovered.append(ent_dir)
+            discovered.append((ent_dir, (ename,)))
             continue
 
         seen_ent = set()
@@ -1159,7 +1164,7 @@ def _collect_json_manifest_dirs(
                     rc = str(child_dir)
                 if rc not in seen_ent:
                     seen_ent.add(rc)
-                    discovered.append(child_dir)
+                    discovered.append((child_dir, (cname,)))
 
         if nested_inc:
             try:
@@ -1193,10 +1198,11 @@ def _collect_json_manifest_dirs(
                 ):
                     continue
                 rc = str(cand_resolved)
-                _state.setdefault("rel_labels", {}).setdefault(rc, set()).add(rel_norm)
                 if rc not in seen_ent:
                     seen_ent.add(rc)
-                    discovered.append(cand_dir)
+                    discovered.append(
+                        (cand_dir, tuple(dict.fromkeys((cname, rel_norm))))
+                    )
 
     subtree_hit_cycle = _state.get("hit_cycle", False)
     subtree_hit_depth_limit = _state.get("hit_depth_limit", False)
@@ -1269,10 +1275,27 @@ def _iter_agent_files_from_dir(adir):
             continue
 
 
+def _iter_agent_records_from_dir(adir):
+    """Yield (declared_name, labels_tuple) from adir/*.md and adir/*/agent.md."""
+    for af, file_label in _iter_agent_files_from_dir(adir):
+        aname = _extract_agent_declared_name(af)
+        if af.name.lower() == "agent.md":
+            labels = tuple(
+                dict.fromkeys(
+                    (file_label, aname, f"{file_label}/agent.md", f"{aname}/agent.md")
+                )
+            )
+        else:
+            labels = tuple(
+                dict.fromkeys((file_label, aname, af.name, f"{aname}/agent.md"))
+            )
+        yield aname, labels
+
+
 def _iter_agent_names_from_dir(adir):
     """Yield custom agent invocation names from adir/*.md and adir/*/agent.md, skipping unreadable dirs."""
-    for af, _lbl in _iter_agent_files_from_dir(adir):
-        yield _extract_agent_declared_name(af)
+    for aname, _labels in _iter_agent_records_from_dir(adir):
+        yield aname
 
 
 def _matches_agent_manifest_item(rel_or_name, patterns):
@@ -1605,6 +1628,7 @@ def discover_installed_customizations(
     mcp_to_plugin = dict(KNOWN_PLUGIN_MCP_PREFIXES)
     mcp_alias_to_server = {}
     agent_to_plugin = {}
+    agent_labels = {}
     skill_to_plugin = {}
     skill_paths = {}
     cli_to_plugin = {}
@@ -1797,7 +1821,8 @@ def discover_installed_customizations(
                         skills[qname] = {"enabled": p_enabled}
 
         # Discover plugin-bundled agents (agents/*.md and agents/*/agent.md)
-        for aname in _iter_agent_names_from_dir(pdir / "agents"):
+        for aname, alabels in _iter_agent_records_from_dir(pdir / "agents"):
+            agent_labels.setdefault(aname, set()).update(alabels)
             if aname not in agents or (p_enabled and not agents[aname].get("enabled")):
                 agents[aname] = {"enabled": p_enabled}
                 agent_to_plugin[aname] = pname
@@ -1926,6 +1951,7 @@ def discover_installed_customizations(
         ws_local_skills = []
         ws_skill_excludes = set()
         ws_local_agents = set()
+        ws_local_agent_labels = {}
         ws_local_excludes = []
         for dot in WORKSPACE_DOT_DIRS:
             ws_sdir = ws_root / dot / "skills"
@@ -1948,8 +1974,11 @@ def discover_installed_customizations(
                     ws_local_skills.append(
                         (manifest_skill_dir.name, manifest_skill_dir)
                     )
-            for aname in _iter_agent_names_from_dir(ws_root / dot / "agents"):
+            for aname, alabels in _iter_agent_records_from_dir(
+                ws_root / dot / "agents"
+            ):
                 ws_local_agents.add(aname)
+                ws_local_agent_labels.setdefault(aname, set()).update(alabels)
             ws_anames, ws_aexc, ws_ainc = _collect_agent_names_from_manifest(
                 ws_root / dot / "agents.json",
                 fallback_root=ws_root,
@@ -1957,7 +1986,11 @@ def discover_installed_customizations(
             )
             ws_local_excludes.extend(ws_aexc)
             inventory_incomplete = inventory_incomplete or ws_ainc
-            ws_local_agents.update(ws_anames)
+            for aname in ws_anames:
+                ws_local_agents.add(aname)
+                ws_local_agent_labels.setdefault(aname, set()).update(
+                    (aname, f"{aname}/agent.md")
+                )
         for sname, spath in ws_local_skills:
             if sname in ws_skill_excludes:
                 continue
@@ -1967,9 +2000,14 @@ def discover_installed_customizations(
             ws_local_agents = {
                 a
                 for a in ws_local_agents
-                if not _matches_agent_labels((a, f"{a}/agent.md"), ws_local_excludes)
+                if not _matches_agent_labels(
+                    ws_local_agent_labels.get(a, (a, f"{a}/agent.md")),
+                    ws_local_excludes,
+                )
             }
-        ws_agent_inventories.append((ws_root, ws_local_agents, ws_local_excludes))
+        ws_agent_inventories.append(
+            (ws_root, ws_local_agents, ws_local_excludes, ws_local_agent_labels)
+        )
 
     cfg_m_skills, cfg_s_exc, cfg_s_inc = _collect_json_manifest_dirs(
         cfg_dir / "skills.json",
@@ -2022,14 +2060,19 @@ def discover_installed_customizations(
                 sname = smd.parent.name
                 skills.setdefault(sname, {"enabled": True, "builtin": True})
 
-    global_agents = set(_iter_agent_names_from_dir(cfg_dir / "agents"))
+    global_agents = set()
+    for aname, alabels in _iter_agent_records_from_dir(cfg_dir / "agents"):
+        global_agents.add(aname)
+        agent_labels.setdefault(aname, set()).update(alabels)
     cfg_anames, cfg_aexc, cfg_ainc = _collect_agent_names_from_manifest(
         cfg_dir / "agents.json",
         fallback_root=cfg_dir,
         return_details=True,
     )
     inventory_incomplete = inventory_incomplete or cfg_ainc
-    global_agents.update(cfg_anames)
+    for aname in cfg_anames:
+        global_agents.add(aname)
+        agent_labels.setdefault(aname, set()).update((aname, f"{aname}/agent.md"))
     for aname in global_agents:
         if not agents.get(aname, {}).get("enabled") or len(ws_roots) <= 1:
             agent_to_plugin.pop(aname, None)
@@ -2037,7 +2080,9 @@ def discover_installed_customizations(
 
     if cfg_aexc:
         for aname in list(agents.keys()):
-            if _matches_agent_labels((aname, f"{aname}/agent.md"), cfg_aexc):
+            if _matches_agent_labels(
+                agent_labels.get(aname, (aname, f"{aname}/agent.md")), cfg_aexc
+            ):
                 agents.pop(aname, None)
                 agent_to_plugin.pop(aname, None)
 
@@ -2049,19 +2094,24 @@ def discover_installed_customizations(
             aname
             for aname in list(agents.keys())
             if all(
-                _matches_agent_labels((aname, f"{aname}/agent.md"), ws_exc)
-                for _ws_root, _ws_ag, ws_exc in ws_agent_inventories
+                _matches_agent_labels(
+                    agent_labels.get(aname, (aname, f"{aname}/agent.md")), ws_exc
+                )
+                for _ws_root, _ws_ag, ws_exc, _ws_lbls in ws_agent_inventories
             )
         ]
         for aname in all_ws_excluded:
             agents.pop(aname, None)
             agent_to_plugin.pop(aname, None)
-        for ws_root_item, ws_local_agents, _ws_exc in ws_agent_inventories:
+        for ws_root_item, ws_local_agents, _ws_exc, ws_lbls in ws_agent_inventories:
             effective_ws_agents = {
                 a
                 for a in ws_local_agents
                 if not (
-                    cfg_aexc and _matches_agent_labels((a, f"{a}/agent.md"), cfg_aexc)
+                    cfg_aexc
+                    and _matches_agent_labels(
+                        ws_lbls.get(a, (a, f"{a}/agent.md")), cfg_aexc
+                    )
                 )
             }
             if effective_ws_agents:

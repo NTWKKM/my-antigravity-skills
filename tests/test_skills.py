@@ -1397,8 +1397,13 @@ class TestProbeEnvironment(unittest.TestCase):
             (cfg_dir / "rules" / "num_glob.md").write_text(
                 "---\ntrigger: glob\nglobs: 123\n---\nBody.\n", encoding="utf-8"
             )
+            (cfg_dir / "rules" / "num_glob_comment.md").write_text(
+                "---\ntrigger: glob\nglobs: 123 # inline comment\n---\nBody.\n",
+                encoding="utf-8",
+            )
             (cfg_dir / "rules" / "quoted_num_glob.md").write_text(
-                '---\ntrigger: glob\nglobs: "123"\n---\nBody.\n', encoding="utf-8"
+                '---\ntrigger: glob\nglobs: "123" # inline comment\n---\nBody.\n',
+                encoding="utf-8",
             )
 
             with mock.patch.object(Path, "home", return_value=tmp_home):
@@ -1410,6 +1415,7 @@ class TestProbeEnvironment(unittest.TestCase):
             }
             self.assertIn("empty_block.md", invalid_mod)
             self.assertIn("num_glob.md", invalid_mod)
+            self.assertIn("num_glob_comment.md", invalid_mod)
             self.assertNotIn("quoted_num_glob.md", invalid_mod)
 
             # 2. Declared frontmatter name: patch-reviewer in agents/reviewer.md must index under patch-reviewer and credit plugin qa
@@ -1438,11 +1444,15 @@ class TestProbeEnvironment(unittest.TestCase):
             (child_ws / ".agents" / "skills" / "keep" / "SKILL.md").write_text(
                 "---\nname: keep\ndescription: k\n---\n", encoding="utf-8"
             )
-            # Inherited skill manifest with nested relative path database/migrate-schema
+            # Inherited skill manifest with nested relative paths database/migrate-schema and database/skip-schema
             shared_sk = tmp_path / "shared_sk"
             (shared_sk / "database" / "migrate-schema").mkdir(parents=True)
             (shared_sk / "database" / "migrate-schema" / "SKILL.md").write_text(
                 "---\nname: migrate-schema\ndescription: m\n---\n", encoding="utf-8"
+            )
+            (shared_sk / "database" / "skip-schema").mkdir(parents=True)
+            (shared_sk / "database" / "skip-schema" / "SKILL.md").write_text(
+                "---\nname: skip-schema\ndescription: s\n---\n", encoding="utf-8"
             )
             child_manifest = tmp_path / "child_skills.json"
             child_manifest.write_text(
@@ -1451,7 +1461,10 @@ class TestProbeEnvironment(unittest.TestCase):
                         "entries": [
                             {
                                 "path": str(shared_sk),
-                                "include_only": ["database/migrate-schema"],
+                                "include_only": [
+                                    "database/migrate-schema",
+                                    "database/skip-schema",
+                                ],
                             }
                         ]
                     }
@@ -1461,11 +1474,14 @@ class TestProbeEnvironment(unittest.TestCase):
             (child_ws / ".agents" / "skills.json").write_text(
                 json.dumps(
                     {
-                        "exclude": ["draft"],
+                        "exclude": ["draft", "database/skip-schema"],
                         "inherits": [
                             {
                                 "path": str(child_manifest),
-                                "include_only": ["database/migrate-schema"],
+                                "include_only": [
+                                    "database/migrate-schema",
+                                    "database/skip-schema",
+                                ],
                             }
                         ],
                     }
@@ -1488,8 +1504,16 @@ class TestProbeEnvironment(unittest.TestCase):
             self.assertIn("patch-reviewer", inst["agents"])
             self.assertEqual(inst["agent_to_plugin"].get("patch-reviewer"), "qa")
             self.assertNotIn("draft", inst["skills"])
+            self.assertNotIn("skip-schema", inst["skills"])
             self.assertIn("keep", inst["skills"])
             self.assertIn("migrate-schema", inst["skills"])
+            probe_dirs = probe_environment._collect_json_manifest_dirs(
+                child_ws / ".agents" / "skills.json",
+                fallback_root=child_ws,
+                marker_relpaths=("SKILL.md",),
+                exact_match=True,
+            )
+            self.assertEqual([d.name for d in probe_dirs], ["migrate-schema"])
 
             # Child session with repo_path=repo_root and workspace_path=child_ws must NOT credit qa plugin
             convs = [
@@ -1510,6 +1534,97 @@ class TestProbeEnvironment(unittest.TestCase):
             self.assertTrue(usage.get("inventory_incomplete"))
             self.assertEqual(usage["agents"]["patch-reviewer"]["total"], 2)
             self.assertEqual(usage["plugins"]["qa"]["agent"], 1)
+
+    def test_coderabbit_round3_regressions(self):
+        """Regression tests for round-3 CodeRabbit findings: sibling manifest label isolation and agent file-label preservation for top-level exclusions."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Sibling manifest label isolation: rejected sib_a nested label must not leak to direct sib_b
+            shared_sk = tmp_path / "shared_sk"
+            (shared_sk / "database" / "migrate-schema").mkdir(parents=True)
+            (shared_sk / "database" / "migrate-schema" / "SKILL.md").write_text(
+                "---\nname: migrate-schema\ndescription: m\n---\n", encoding="utf-8"
+            )
+            sib_a = tmp_path / "sib_a.json"
+            sib_a.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": str(shared_sk),
+                                "include_only": ["database/migrate-schema"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sib_b = tmp_path / "sib_b.json"
+            sib_b.write_text(
+                json.dumps({"entries": [{"path": str(shared_sk / "database")}]}),
+                encoding="utf-8",
+            )
+            parent_manifest = tmp_path / "parent_skills.json"
+            parent_manifest.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {
+                                "path": str(sib_a),
+                                "exclude": ["database/migrate-schema"],
+                            },
+                            {
+                                "path": str(sib_b),
+                                "include_only": ["database/migrate-schema"],
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            probe_dirs = probe_environment._collect_json_manifest_dirs(
+                parent_manifest,
+                fallback_root=tmp_path,
+                marker_relpaths=("SKILL.md",),
+                exact_match=True,
+            )
+            audit_dirs = audit_trajectories._collect_json_manifest_dirs(
+                parent_manifest,
+                fallback_root=tmp_path,
+                marker_relpaths=("SKILL.md",),
+                exact_match=True,
+            )
+            self.assertEqual(probe_dirs, [])
+            self.assertEqual(audit_dirs, [])
+
+            # 2. Agent file-label preservation for top-level exclusions in both config and workspace discovery
+            cfg_dir = tmp_path / "home" / ".gemini" / "config"
+            (cfg_dir / "agents" / "reviewer").mkdir(parents=True)
+            (cfg_dir / "agents" / "reviewer" / "agent.md").write_text(
+                "---\nname: global-patch-rev\ndescription: Global rev\n---\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "agents.json").write_text(
+                json.dumps({"exclude": ["reviewer/agent.md"]}), encoding="utf-8"
+            )
+
+            ws_root = tmp_path / "repo"
+            (ws_root / ".git").mkdir(parents=True)
+            (ws_root / ".agents" / "agents" / "local_rev").mkdir(parents=True)
+            (ws_root / ".agents" / "agents" / "local_rev" / "agent.md").write_text(
+                "---\nname: ws-patch-rev\ndescription: WS rev\n---\n",
+                encoding="utf-8",
+            )
+            (ws_root / ".agents" / "agents.json").write_text(
+                json.dumps({"exclude": ["local_rev/agent.md"]}), encoding="utf-8"
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir, workspace_dirs=[ws_root]
+            )
+            self.assertNotIn("global-patch-rev", inst["agents"])
+            self.assertNotIn("ws-patch-rev", inst["agents"])
 
     def test_dec_2026_probe_broken_symlinks_isolated(self):
         """Broken customization symlinks (including dangling skills/<name>/SKILL.md) are detected cleanly with permission-aware skip on Windows."""

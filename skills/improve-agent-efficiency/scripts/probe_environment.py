@@ -654,6 +654,7 @@ def _collect_json_manifest_dirs(
     _state=None,
     max_visits=MAX_MANIFEST_VISITS,
     exact_match=False,
+    _return_records=False,
 ):
     """Resolve customization directories declared in plugins.json (entries/inherits/include_only/exclude)."""
     if _state is None:
@@ -663,7 +664,6 @@ def _collect_json_manifest_dirs(
             "budget_exceeded": False,
             "reported_budget_exceeded": False,
             "cache": {},
-            "rel_labels": {},
         }
     if _depth > 8:
         _state["hit_depth_limit"] = True
@@ -708,7 +708,8 @@ def _collect_json_manifest_dirs(
         bool(exact_match),
     )
     if cache_key in _state["cache"]:
-        return list(_state["cache"][cache_key])
+        cached_recs = list(_state["cache"][cache_key])
+        return cached_recs if _return_records else [d for d, _lbls in cached_recs]
 
     active_visited.add(resolved_mf)
 
@@ -742,17 +743,22 @@ def _collect_json_manifest_dirs(
     _state["hit_cycle"] = False
     _state["hit_depth_limit"] = False
     discovered = []
-    seen_discovered = set()
+    seen_discovered = {}
 
-    def _add_discovered(dpath):
+    def _add_discovered(dpath, labels=None):
         try:
             rd = str(dpath.resolve())
         except OSError:
             rd = str(dpath)
+        lbls = tuple(dict.fromkeys(labels if labels else (dpath.name,)))
         key = (dpath.name, rd)
         if key not in seen_discovered:
-            seen_discovered.add(key)
-            discovered.append(dpath)
+            seen_discovered[key] = len(discovered)
+            discovered.append((dpath, lbls))
+        else:
+            idx = seen_discovered[key]
+            prev_d, prev_lbls = discovered[idx]
+            discovered[idx] = (prev_d, tuple(dict.fromkeys(prev_lbls + lbls)))
 
     def _match_filter(name, pats):
         if exact_match:
@@ -786,6 +792,7 @@ def _collect_json_manifest_dirs(
             )
         return [], False
 
+    top_exclude, _ = _validate_filter_field(data, "exclude")
     if "inherits" not in data:
         inherits_list = []
     elif isinstance(data["inherits"], list):
@@ -838,7 +845,7 @@ def _collect_json_manifest_dirs(
         if inh_path is None:
             _state["incomplete"] = True
             continue
-        for child_dir in _collect_json_manifest_dirs(
+        for child_dir, child_labels in _collect_json_manifest_dirs(
             inh_path,
             fallback_root=fallback_root,
             marker_relpaths=marker_relpaths,
@@ -848,24 +855,20 @@ def _collect_json_manifest_dirs(
             _state=_state,
             max_visits=max_visits,
             exact_match=exact_match,
+            _return_records=True,
         ):
-            cname = child_dir.name
-            try:
-                child_res = str(child_dir.resolve())
-            except OSError:
-                child_res = str(child_dir)
-            child_labels = (cname,) + tuple(
-                _state.setdefault("rel_labels", {}).get(child_res, ())
-            )
             if inc_only and not any(
                 _match_filter(lbl, inc_only) for lbl in child_labels
             ):
                 continue
             if exc_list and any(_match_filter(lbl, exc_list) for lbl in child_labels):
                 continue
-            _add_discovered(child_dir)
+            if top_exclude and any(
+                _match_filter(lbl, top_exclude) for lbl in child_labels
+            ):
+                continue
+            _add_discovered(child_dir, child_labels)
 
-    top_exclude, _ = _validate_filter_field(data, "exclude")
     if "entries" not in data:
         entries_list = []
     elif isinstance(data["entries"], list):
@@ -911,7 +914,7 @@ def _collect_json_manifest_dirs(
                 continue
             if top_exclude and _match_filter(ename, top_exclude):
                 continue
-            discovered.append(ent_dir)
+            discovered.append((ent_dir, (ename,)))
             continue
 
         seen_ent = set()
@@ -948,7 +951,7 @@ def _collect_json_manifest_dirs(
                 ent_key = (cname, rc)
                 if ent_key not in seen_ent:
                     seen_ent.add(ent_key)
-                    discovered.append(child_dir)
+                    discovered.append((child_dir, (cname,)))
 
         if nested_inc:
             try:
@@ -982,11 +985,12 @@ def _collect_json_manifest_dirs(
                 ):
                     continue
                 rc = str(cand_resolved)
-                _state.setdefault("rel_labels", {}).setdefault(rc, set()).add(rel_norm)
                 ent_key = (cname, rc)
                 if ent_key not in seen_ent:
                     seen_ent.add(ent_key)
-                    discovered.append(cand_dir)
+                    discovered.append(
+                        (cand_dir, tuple(dict.fromkeys((cname, rel_norm))))
+                    )
 
     subtree_hit_cycle = _state.get("hit_cycle", False)
     subtree_hit_depth_limit = _state.get("hit_depth_limit", False)
@@ -998,7 +1002,7 @@ def _collect_json_manifest_dirs(
         _state["cache"][cache_key] = list(discovered)
     _state["hit_cycle"] = prev_hit_cycle or subtree_hit_cycle
     _state["hit_depth_limit"] = prev_hit_depth_limit or subtree_hit_depth_limit
-    return discovered
+    return discovered if _return_records else [d for d, _lbls in discovered]
 
 
 def _read_native_plugin_manifest(plugin_dir):
