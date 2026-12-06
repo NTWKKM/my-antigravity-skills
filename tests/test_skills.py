@@ -787,8 +787,9 @@ class TestProbeEnvironment(unittest.TestCase):
             (ws_root / ".git").mkdir(parents=True)
             (ws_root / "AGENTS.md").write_text("w" * 800, encoding="utf-8")
             (ws_root / ".agents" / "rules").mkdir(parents=True)
+            team_text = "---\ntrigger: always_on\n---\n" + ("t" * 400)
             (ws_root / ".agents" / "rules" / "team.md").write_text(
-                "t" * 400, encoding="utf-8"
+                team_text, encoding="utf-8"
             )
             ws_sub = ws_root / "packages" / "web"
             ws_sub.mkdir(parents=True)
@@ -804,13 +805,13 @@ class TestProbeEnvironment(unittest.TestCase):
             # Conditional rules (~80KB) + builtin (~90KB) + disabled (~23KB) must NOT push always-on budget over 20,000 tokens!
             self.assertNotIn("aggregate_rules_over_token_budget", disc_types)
             self.assertGreater(res["conditional_rule_bytes"], 75000)
-            # Exact always-on byte total: GEMINI.md (capped over 24,000 -> 24,001) + always.md + on-plug/AGENTS.md (1000) + ws/AGENTS.md (800) + team.md (400)
+            # Exact always-on byte total: GEMINI.md (capped over 24,000 -> 24,001) + always.md + on-plug/AGENTS.md (1000) + ws/AGENTS.md (800) + team.md
             expected_always_on = (
                 (probe_environment.RULE_FILE_BYTE_CAP + 1)
                 + len(always_text.encode("utf-8"))
                 + 1000
                 + 800
-                + 400
+                + len(team_text.encode("utf-8"))
             )
             self.assertEqual(res["always_on_rule_bytes"], expected_always_on)
             self.assertEqual(
@@ -901,6 +902,1034 @@ class TestProbeEnvironment(unittest.TestCase):
                 "agent_legacy_tool_name",
             ):
                 self.assertIn(expected, disc_types, f"Missing discrepancy {expected}")
+
+    def test_dec_2026_probe_marketplace_symlinks_manifests_rules_skills_hooks(self):
+        """Dec 2026 specs: Marketplace read-only notes, rules.json/agents.json/agent.md/ws mcp_config, modular rule triggers, 24KB skill cap, and plugin hook literal PLUGIN_ROOT."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            (cfg_dir / "rules").mkdir(parents=True)
+            (cfg_dir / "skills").mkdir(parents=True)
+            (cfg_dir / "plugins").mkdir(parents=True)
+            (cfg_dir / "agents").mkdir(parents=True)
+
+            # 1. Standalone GEMINI.md with ONLY description/summary frontmatter is allowed (Dec 4 rules.md)
+            standalone_ok = "---\ndescription: Global invariants\nsummary: Core rules\n---\n# Core\n"
+            (cfg_dir / "GEMINI.md").write_text(standalone_ok, encoding="utf-8")
+
+            # 2. Marketplace-installed read-only plugin (installedFrom.marketplace) vs local plugin
+            (cfg_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "plugins": {
+                            "coderabbit": {
+                                "installedFrom": {
+                                    "id": "antigravity-plugins-partners/plugin/coderabbit",
+                                    "marketplace": "antigravity-plugins-partners",
+                                    "version": "1.3.4",
+                                }
+                            },
+                            "local-kit": {"enabled": True},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mp_plug = cfg_dir / "plugins" / "coderabbit"
+            (mp_plug / "agents").mkdir(parents=True)
+            (mp_plug / "plugin.json").write_text(
+                '{"name": "coderabbit"}', encoding="utf-8"
+            )
+            (mp_plug / "agents" / "autofix.md").write_text(
+                "---\nname: autofix\ntools:\n  - view_file\n  - run_command\n  - send_message\n---\nAutofix.\n",
+                encoding="utf-8",
+            )
+            (mp_plug / "mcp_config.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "mp-legacy-sse": {"url": "https://mp.example.com/sse"}
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Local plugin: ${PLUGIN_ROOT} in mcp_config.json command is flagged (expanded in args/cwd/env, not command),
+            # while literal ${PLUGIN_ROOT} in hooks.json command flags plugin_hook_literal_plugin_root.
+            loc_plug = cfg_dir / "plugins" / "local-kit"
+            (loc_plug / "bin").mkdir(parents=True)
+            mcp_bin = loc_plug / "bin" / "server.sh"
+            mcp_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            mcp_bin.chmod(0o755)
+            (loc_plug / "plugin.json").write_text(
+                json.dumps({"name": "local-kit", "skills": ["./extra-skills"]}),
+                encoding="utf-8",
+            )
+            (loc_plug / "mcp_config.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "local-srv": {"command": "${PLUGIN_ROOT}/bin/server.sh"}
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (loc_plug / "hooks.json").write_text(
+                json.dumps(
+                    {
+                        "bad-plugin-hook": {
+                            "SessionStart": [
+                                {"command": "node ${PLUGIN_ROOT}/scripts/init.mjs"}
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            big_skill_dir = loc_plug / "extra-skills" / "oversized-skill"
+            big_skill_dir.mkdir(parents=True)
+            (big_skill_dir / "SKILL.md").write_text(
+                "---\nname: oversized-skill\ndescription: Too large\n---\n"
+                + ("S" * 24500),
+                encoding="utf-8",
+            )
+
+            # 4. Modular rules: camelCase trigger, YAML-array globs, valid glob & manual triggers (exempt from always_on budget)
+            (cfg_dir / "rules" / "bad_camel.md").write_text(
+                "---\ntrigger: modelDecision\ndescription: camelCase trigger\n---\nIgnored.\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "rules" / "bad_globs_list.md").write_text(
+                "---\ntrigger: glob\nglobs:\n  - '*.ts'\n---\nBad globs.\n",
+                encoding="utf-8",
+            )
+            glob_rule_text = '---\ntrigger: glob\nglobs: "*.py, *_test.py"\n---\n' + (
+                "G" * 10000
+            )
+            (cfg_dir / "rules" / "valid_glob.md").write_text(
+                glob_rule_text, encoding="utf-8"
+            )
+            manual_rule_text = "---\ntrigger: manual\n---\n" + ("M" * 10000)
+            (cfg_dir / "rules" / "valid_manual.md").write_text(
+                manual_rule_text, encoding="utf-8"
+            )
+
+            # 5. Workspace .agents/AGENTS.md, .agents/rules.json (nested rule), .agents/agents/<name>/agent.md, .agents/agents.json, and .agents/mcp_config.json (httpUrl/sseUrl)
+            ws_root = tmp_path / "ws"
+            (ws_root / ".git").mkdir(parents=True)
+            (ws_root / ".agents" / "rules" / "frontend").mkdir(parents=True)
+            dot_agents_md = "D" * 300
+            (ws_root / ".agents" / "AGENTS.md").write_text(
+                dot_agents_md, encoding="utf-8"
+            )
+            nested_rule_text = "---\ntrigger: always_on\n---\n" + ("N" * 500)
+            (ws_root / ".agents" / "rules" / "frontend" / "react.md").write_text(
+                nested_rule_text, encoding="utf-8"
+            )
+            (ws_root / ".agents" / "rules.json").write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": ".agents/rules",
+                                "include_only": ["frontend/react.md"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (ws_root / ".agents" / "agents" / "nested-reviewer").mkdir(parents=True)
+            (
+                ws_root / ".agents" / "agents" / "nested-reviewer" / "agent.md"
+            ).write_text(
+                "---\nname: nested-reviewer\ntools:\n  - view_file\n---\nReview.\n",
+                encoding="utf-8",
+            )
+            ext_agents_dir = tmp_path / "shared-agents"
+            ext_agents_dir.mkdir(parents=True)
+            (ext_agents_dir / "shared-bot.md").write_text(
+                "---\nname: shared-bot\ntools:\n  - read_file\n---\nShared.\n",
+                encoding="utf-8",
+            )
+            (ws_root / ".agents" / "agents.json").write_text(
+                json.dumps({"entries": [{"path": str(ext_agents_dir)}]}),
+                encoding="utf-8",
+            )
+            (ws_root / ".agents" / "mcp_config.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "legacy-ws-sse": {"sseUrl": "https://example.com/events"}
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=str(ws_root)
+                )
+
+            discs = res["discrepancies"]
+            disc_types = {d["type"] for d in discs}
+            self.assertNotIn("standalone_rule_frontmatter_unsupported", disc_types)
+            self.assertNotIn("missing_mcp_command_binary", disc_types)
+            self.assertIn("plugin_mcp_unsupported_command_placeholder", disc_types)
+            self.assertIn("invalid_modular_rule_frontmatter", disc_types)
+            self.assertIn("skill_body_over_24kb_cap", disc_types)
+            self.assertIn("plugin_hook_literal_plugin_root", disc_types)
+            self.assertIn("unsupported_mcp_sse_transport", disc_types)
+
+            # Marketplace coderabbit agent AND MCP findings must be in marketplace_plugin_notes, NOT discrepancies
+            disc_resolved = {
+                str(Path(d["file"]).resolve())
+                for d in discs
+                if d.get("file") and Path(d["file"]).exists()
+            }
+            self.assertNotIn(
+                str((mp_plug / "agents" / "autofix.md").resolve()), disc_resolved
+            )
+            self.assertNotIn(
+                str((mp_plug / "mcp_config.json").resolve()), disc_resolved
+            )
+            mp_notes = res.get("marketplace_plugin_notes", [])
+            self.assertTrue(
+                any(
+                    Path(n.get("file", "")).resolve()
+                    == (mp_plug / "agents" / "autofix.md").resolve()
+                    for n in mp_notes
+                )
+            )
+            self.assertTrue(
+                any(
+                    Path(n.get("file", "")).resolve()
+                    == (mp_plug / "mcp_config.json").resolve()
+                    and n.get("type") == "unsupported_mcp_sse_transport"
+                    for n in mp_notes
+                )
+            )
+
+            # Workspace folder agent.md & agents.json agent ARE flagged in discrepancies
+            self.assertIn(
+                str(
+                    (
+                        ws_root / ".agents" / "agents" / "nested-reviewer" / "agent.md"
+                    ).resolve()
+                ),
+                disc_resolved,
+            )
+            self.assertIn(
+                str((ext_agents_dir / "shared-bot.md").resolve()), disc_resolved
+            )
+
+            # Always-on budget includes standalone GEMINI.md + .agents/AGENTS.md + nested always_on react.md,
+            # while glob/manual (20KB+) are conditional and discarded invalid rules are excluded from always_on!
+            expected_always_on = (
+                len(standalone_ok.encode("utf-8"))
+                + len(dot_agents_md.encode("utf-8"))
+                + len(nested_rule_text.encode("utf-8"))
+            )
+            self.assertEqual(res["always_on_rule_bytes"], expected_always_on)
+            self.assertGreaterEqual(res["conditional_rule_bytes"], 20000)
+
+    def test_dec_2026_probe_marketplace_rule_cap_tilde_include_and_manifest_tilde(self):
+        """Marketplace >24KB rules route to marketplace_plugin_notes; @[label](~/...) expands home & strips frontmatter; manifest ~/ paths are flagged."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+
+            # 1. Included file in ~/ with YAML frontmatter that must be stripped
+            shared_body = "Shared body line.\n"
+            shared_fm = (
+                "---\ntrigger: model_decision\ndescription: " + ("x" * 180) + "\n---\n"
+            )
+            (tmp_home / "shared_rule.md").write_text(
+                shared_fm + shared_body, encoding="utf-8"
+            )
+            gemini_md_text = "# Core\n@[Shared](~/shared_rule.md)\n"
+            (cfg_dir / "GEMINI.md").write_text(gemini_md_text, encoding="utf-8")
+
+            # 2. Read-only Marketplace plugin with >24KB rule
+            mp_plug = cfg_dir / "plugins" / "mp-big-rule"
+            (mp_plug / "rules").mkdir(parents=True)
+            (mp_plug / "plugin.json").write_text(
+                json.dumps({"name": "mp-big-rule"}), encoding="utf-8"
+            )
+            (mp_plug / "rules" / "huge.md").write_text(
+                "---\ntrigger: model_decision\ndescription: Huge rule\n---\n"
+                + ("a" * 25000),
+                encoding="utf-8",
+            )
+            (cfg_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "plugins": {
+                            "mp-big-rule": {
+                                "enabled": True,
+                                "installedFrom": {
+                                    "marketplace": "antigravity-plugins-official"
+                                },
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 3. Workspace manifests using unsupported ~/ paths
+            ws_root = tmp_path / "ws"
+            (ws_root / ".git").mkdir(parents=True)
+            (ws_root / ".agents").mkdir(parents=True)
+            (tmp_home / "tilde_rules").mkdir(parents=True)
+            (tmp_home / "tilde_rules" / "ignored.md").write_text(
+                "---\ntrigger: always_on\n---\n" + ("z" * 500), encoding="utf-8"
+            )
+            (ws_root / ".agents" / "rules.json").write_text(
+                json.dumps({"entries": [{"path": "~/tilde_rules"}]}),
+                encoding="utf-8",
+            )
+            (ws_root / ".agents" / "skills.json").write_text(
+                json.dumps({"entries": [{"path": "~/tilde_skills"}]}),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=str(ws_root)
+                )
+
+            discs = res["discrepancies"]
+            mp_notes = res.get("marketplace_plugin_notes", [])
+
+            # Marketplace >24KB rule must be in marketplace_plugin_notes, NOT discrepancies
+            self.assertFalse(
+                any(d.get("type") == "rule_file_over_24kb_cap" for d in discs)
+            )
+            self.assertTrue(
+                any(
+                    n.get("type") == "rule_file_over_24kb_cap"
+                    and Path(n.get("file", "")).resolve()
+                    == (mp_plug / "rules" / "huge.md").resolve()
+                    for n in mp_notes
+                )
+            )
+
+            # Manifest ~/ paths must emit manifest_tilde_path_unsupported and not load ~/tilde_rules
+            tilde_discs = [
+                d for d in discs if d.get("type") == "manifest_tilde_path_unsupported"
+            ]
+            self.assertEqual(len(tilde_discs), 2)
+            self.assertEqual(
+                {d.get("path") for d in tilde_discs},
+                {"~/tilde_rules", "~/tilde_skills"},
+            )
+
+            # ~/ include must expand via Path.home() and strip included YAML frontmatter
+            expected_always_on = len(f"# Core\n{shared_body}\n".encode("utf-8"))
+            self.assertEqual(res["always_on_rule_bytes"], expected_always_on)
+
+    def test_coderabbit_hardening_probe_and_audit_regressions(self):
+        """Regression tests for CodeRabbit review findings across probe_environment.py and audit_trajectories.py."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            (cfg_dir / "rules").mkdir(parents=True)
+            (cfg_dir / "agents").mkdir(parents=True)
+
+            # 1. YAML mapping globs: {src: "*.py"} must be rejected as non-string
+            (cfg_dir / "GEMINI.md").write_text("# Core\n", encoding="utf-8")
+            (cfg_dir / "rules" / "map_glob.md").write_text(
+                '---\ntrigger: glob\nglobs: {src: "*.py"}\n---\nBody.\n',
+                encoding="utf-8",
+            )
+
+            # 2. Marketplace-only missing binary reference must go to marketplace_plugin_notes, NOT discrepancies
+            mp_plug = cfg_dir / "plugins" / "mp-jq"
+            (mp_plug / "rules").mkdir(parents=True)
+            (mp_plug / "plugin.json").write_text('{"name": "mp-jq"}', encoding="utf-8")
+            (mp_plug / "rules" / "jq_rule.md").write_text(
+                "---\ntrigger: model_decision\ndescription: uses jq\n---\nUse `jq` for JSON.\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "plugins": {
+                            "mp-jq": {
+                                "enabled": True,
+                                "installedFrom": {
+                                    "marketplace": "antigravity-plugins-official"
+                                },
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 3. Malformed workspace mcp_config.json, malformed skills.json, missing path in rules.json
+            ws_a = tmp_path / "ws_a"
+            (ws_a / ".git").mkdir(parents=True)
+            (ws_a / ".agents").mkdir(parents=True)
+            (ws_a / ".agents" / "mcp_config.json").write_text(
+                "{bad json", encoding="utf-8"
+            )
+            (ws_a / ".agents" / "skills.json").write_text("{bad json", encoding="utf-8")
+            (ws_a / ".agents" / "rules.json").write_text(
+                json.dumps({"entries": [{}]}), encoding="utf-8"
+            )
+
+            # 4. Partial YAML frontmatter truncated by max_input_bytes must NOT trigger rule_file_over_24kb_cap
+            huge_fm = "---\ndescription: " + ("x" * 30000) + "\n---\nTiny body.\n"
+            inc_file = tmp_home / "huge_fm.md"
+            inc_file.write_text(huge_fm, encoding="utf-8")
+            _, over_cap, visit_lim, _ = probe_environment._expand_rule_includes(
+                "@[Inc](~/huge_fm.md)",
+                cfg_dir / "GEMINI.md",
+                [cfg_dir],
+                max_bytes=24000,
+                max_input_bytes=1000,
+                return_status=True,
+            )
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                _, over_cap, visit_lim, _ = probe_environment._expand_rule_includes(
+                    "@[Inc](~/huge_fm.md)",
+                    cfg_dir / "GEMINI.md",
+                    [cfg_dir],
+                    max_bytes=24000,
+                    max_input_bytes=1000,
+                    return_status=True,
+                )
+            self.assertFalse(over_cap)
+            self.assertTrue(visit_lim)
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies(
+                    {"jq": {"installed": False}}, workspace_dir=str(ws_a)
+                )
+
+            discs = res["discrepancies"]
+            disc_types = {d["type"] for d in discs}
+            mp_notes = res.get("marketplace_plugin_notes", [])
+            self.assertIn("invalid_modular_rule_frontmatter", disc_types)
+            self.assertIn("mcp_config_parse_error", disc_types)
+            self.assertIn("manifest_parse_error", disc_types)
+            self.assertIn("invalid_manifest_field", disc_types)
+            self.assertTrue(res["rule_totals_incomplete"])
+            self.assertFalse(
+                any(
+                    d.get("type") == "missing_required_binary" and d.get("tool") == "jq"
+                    for d in discs
+                )
+            )
+            self.assertTrue(
+                any(
+                    n.get("type") == "missing_required_binary" and n.get("tool") == "jq"
+                    for n in mp_notes
+                )
+            )
+
+            # 5. Multi-workspace agent override must NOT credit plugin in ws_a, while ws_b still credits plugin
+            p_rev = cfg_dir / "plugins" / "rev-plug"
+            (p_rev / "agents").mkdir(parents=True)
+            (p_rev / "plugin.json").write_text('{"name": "rev-plug"}', encoding="utf-8")
+            (p_rev / "agents" / "reviewer.md").write_text(
+                "---\nname: reviewer\ndescription: p\n---\n", encoding="utf-8"
+            )
+            (ws_a / ".agents" / "agents" / "reviewer").mkdir(parents=True)
+            (ws_a / ".agents" / "agents" / "reviewer" / "agent.md").write_text(
+                "---\nname: reviewer\ndescription: ws_a override\n---\n",
+                encoding="utf-8",
+            )
+            ws_b = tmp_path / "ws_b"
+            (ws_b / ".git").mkdir(parents=True)
+            (ws_b / ".agents").mkdir(parents=True)
+            # Malformed agents.json in ws_b must propagate inventory_incomplete into customization_usage
+            (ws_b / ".agents" / "agents.json").write_text(
+                json.dumps({"entries": [{"path": "~/tilde_agents"}]}),
+                encoding="utf-8",
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir, workspace_dirs=[ws_a, ws_b]
+            )
+            self.assertTrue(inst["inventory_incomplete"])
+            convs = [
+                {
+                    "id": "conv-a",
+                    "repo_path": str(ws_a),
+                    "customization_events": [("agents", "reviewer", "agent")],
+                },
+                {
+                    "id": "conv-b",
+                    "repo_path": str(ws_b),
+                    "customization_events": [("agents", "reviewer", "agent")],
+                },
+            ]
+            usage = audit_trajectories.aggregate_customization_usage(convs, inst)
+            self.assertTrue(usage.get("inventory_incomplete"))
+            self.assertEqual(usage["agents"]["reviewer"]["total"], 2)
+            # Only conv-b (not overridden in ws_a) should credit rev-plug
+            self.assertEqual(usage["plugins"]["rev-plug"]["agent"], 1)
+
+    def test_coderabbit_round2_regressions(self):
+        """Regression tests for round-2 CodeRabbit findings: empty block scalar, numeric globs, declared agent name, skill excludes, inherited rel paths, and child workspace overrides."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            (cfg_dir / "rules").mkdir(parents=True)
+            (cfg_dir / "GEMINI.md").write_text("# Core\n", encoding="utf-8")
+
+            # 1. Empty block-scalar description: |- AND numeric globs: 123 must be rejected; quoted globs: "123" must pass
+            (cfg_dir / "rules" / "empty_block.md").write_text(
+                "---\ntrigger: model_decision\ndescription: |-\n\n---\nBody.\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "rules" / "num_glob.md").write_text(
+                "---\ntrigger: glob\nglobs: 123\n---\nBody.\n", encoding="utf-8"
+            )
+            (cfg_dir / "rules" / "num_glob_comment.md").write_text(
+                "---\ntrigger: glob\nglobs: 123 # inline comment\n---\nBody.\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "rules" / "quoted_num_glob.md").write_text(
+                '---\ntrigger: glob\nglobs: "123" # inline comment\n---\nBody.\n',
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies({})
+            invalid_mod = {
+                Path(d["file"]).name
+                for d in res["discrepancies"]
+                if d.get("type") == "invalid_modular_rule_frontmatter"
+            }
+            self.assertIn("empty_block.md", invalid_mod)
+            self.assertIn("num_glob.md", invalid_mod)
+            self.assertIn("num_glob_comment.md", invalid_mod)
+            self.assertNotIn("quoted_num_glob.md", invalid_mod)
+
+            # 2. Declared frontmatter name: patch-reviewer in agents/reviewer.md must index under patch-reviewer and credit plugin qa
+            qa_plug = cfg_dir / "plugins" / "qa"
+            (qa_plug / "agents").mkdir(parents=True)
+            (qa_plug / "plugin.json").write_text('{"name": "qa"}', encoding="utf-8")
+            (qa_plug / "agents" / "reviewer.md").write_text(
+                "---\nname: patch-reviewer\ndescription: Reviews patches\n---\n",
+                encoding="utf-8",
+            )
+
+            # 3. Child workspace /repo/tools override + top-level skills.json exclude on .agents/skills/draft
+            repo_root = tmp_path / "repo"
+            (repo_root / ".git").mkdir(parents=True)
+            child_ws = repo_root / "tools"
+            (child_ws / ".agents" / "agents").mkdir(parents=True)
+            (child_ws / ".agents" / "agents" / "local_rev.md").write_text(
+                "---\nname: patch-reviewer\ndescription: Child override\n---\n",
+                encoding="utf-8",
+            )
+            (child_ws / ".agents" / "skills" / "draft").mkdir(parents=True)
+            (child_ws / ".agents" / "skills" / "draft" / "SKILL.md").write_text(
+                "---\nname: draft\ndescription: d\n---\n", encoding="utf-8"
+            )
+            (child_ws / ".agents" / "skills" / "keep").mkdir(parents=True)
+            (child_ws / ".agents" / "skills" / "keep" / "SKILL.md").write_text(
+                "---\nname: keep\ndescription: k\n---\n", encoding="utf-8"
+            )
+            # Inherited skill manifest with nested relative paths database/migrate-schema and database/skip-schema
+            shared_sk = tmp_path / "shared_sk"
+            (shared_sk / "database" / "migrate-schema").mkdir(parents=True)
+            (shared_sk / "database" / "migrate-schema" / "SKILL.md").write_text(
+                "---\nname: migrate-schema\ndescription: m\n---\n", encoding="utf-8"
+            )
+            (shared_sk / "database" / "skip-schema").mkdir(parents=True)
+            (shared_sk / "database" / "skip-schema" / "SKILL.md").write_text(
+                "---\nname: skip-schema\ndescription: s\n---\n", encoding="utf-8"
+            )
+            child_manifest = tmp_path / "child_skills.json"
+            child_manifest.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": str(shared_sk),
+                                "include_only": [
+                                    "database/migrate-schema",
+                                    "database/skip-schema",
+                                ],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (child_ws / ".agents" / "skills.json").write_text(
+                json.dumps(
+                    {
+                        "exclude": ["draft", "database/skip-schema"],
+                        "inherits": [
+                            {
+                                "path": str(child_manifest),
+                                "include_only": [
+                                    "database/migrate-schema",
+                                    "database/skip-schema",
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            other_ws = tmp_path / "other_ws"
+            (other_ws / ".git").mkdir(parents=True)
+            (other_ws / ".agents").mkdir(parents=True)
+            # Malformed plugins.json must set inventory_incomplete=True
+            (other_ws / ".agents" / "plugins.json").write_text(
+                "{broken", encoding="utf-8"
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir, workspace_dirs=[child_ws, other_ws]
+            )
+            self.assertTrue(inst["inventory_incomplete"])
+            self.assertIn("patch-reviewer", inst["agents"])
+            self.assertEqual(inst["agent_to_plugin"].get("patch-reviewer"), "qa")
+            self.assertNotIn("draft", inst["skills"])
+            self.assertNotIn("skip-schema", inst["skills"])
+            self.assertIn("keep", inst["skills"])
+            self.assertIn("migrate-schema", inst["skills"])
+            probe_dirs = probe_environment._collect_json_manifest_dirs(
+                child_ws / ".agents" / "skills.json",
+                fallback_root=child_ws,
+                marker_relpaths=("SKILL.md",),
+                exact_match=True,
+            )
+            self.assertEqual([d.name for d in probe_dirs], ["migrate-schema"])
+
+            # Child session with repo_path=repo_root and workspace_path=child_ws must NOT credit qa plugin
+            convs = [
+                {
+                    "id": "conv-child",
+                    "repo_path": str(repo_root),
+                    "workspace_path": str(child_ws),
+                    "customization_events": [("agents", "patch-reviewer", "agent")],
+                },
+                {
+                    "id": "conv-other",
+                    "repo_path": str(other_ws),
+                    "workspace_path": str(other_ws),
+                    "customization_events": [("agents", "patch-reviewer", "agent")],
+                },
+            ]
+            usage = audit_trajectories.aggregate_customization_usage(convs, inst)
+            self.assertTrue(usage.get("inventory_incomplete"))
+            self.assertEqual(usage["agents"]["patch-reviewer"]["total"], 2)
+            self.assertEqual(usage["plugins"]["qa"]["agent"], 1)
+
+    def test_coderabbit_round3_regressions(self):
+        """Regression tests for round-3 CodeRabbit findings: sibling manifest label isolation and agent file-label preservation for top-level exclusions."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Sibling manifest label isolation: rejected sib_a nested label must not leak to direct sib_b
+            shared_sk = tmp_path / "shared_sk"
+            (shared_sk / "database" / "migrate-schema").mkdir(parents=True)
+            (shared_sk / "database" / "migrate-schema" / "SKILL.md").write_text(
+                "---\nname: migrate-schema\ndescription: m\n---\n", encoding="utf-8"
+            )
+            sib_a = tmp_path / "sib_a.json"
+            sib_a.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": str(shared_sk),
+                                "include_only": ["database/migrate-schema"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sib_b = tmp_path / "sib_b.json"
+            sib_b.write_text(
+                json.dumps({"entries": [{"path": str(shared_sk / "database")}]}),
+                encoding="utf-8",
+            )
+            parent_manifest = tmp_path / "parent_skills.json"
+            parent_manifest.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {
+                                "path": str(sib_a),
+                                "exclude": ["database/migrate-schema"],
+                            },
+                            {
+                                "path": str(sib_b),
+                                "include_only": ["database/migrate-schema"],
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            probe_dirs = probe_environment._collect_json_manifest_dirs(
+                parent_manifest,
+                fallback_root=tmp_path,
+                marker_relpaths=("SKILL.md",),
+                exact_match=True,
+            )
+            audit_dirs = audit_trajectories._collect_json_manifest_dirs(
+                parent_manifest,
+                fallback_root=tmp_path,
+                marker_relpaths=("SKILL.md",),
+                exact_match=True,
+            )
+            self.assertEqual(probe_dirs, [])
+            self.assertEqual(audit_dirs, [])
+
+            # 2. Agent file-label preservation for top-level exclusions in both config and workspace discovery
+            cfg_dir = tmp_path / "home" / ".gemini" / "config"
+            (cfg_dir / "agents" / "reviewer").mkdir(parents=True)
+            (cfg_dir / "agents" / "reviewer" / "agent.md").write_text(
+                "---\nname: global-patch-rev\ndescription: Global rev\n---\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "agents.json").write_text(
+                json.dumps({"exclude": ["reviewer/agent.md"]}), encoding="utf-8"
+            )
+
+            ws_root = tmp_path / "repo"
+            (ws_root / ".git").mkdir(parents=True)
+            (ws_root / ".agents" / "agents" / "local_rev").mkdir(parents=True)
+            (ws_root / ".agents" / "agents" / "local_rev" / "agent.md").write_text(
+                "---\nname: ws-patch-rev\ndescription: WS rev\n---\n",
+                encoding="utf-8",
+            )
+            (ws_root / ".agents" / "agents.json").write_text(
+                json.dumps({"exclude": ["local_rev/agent.md"]}), encoding="utf-8"
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir, workspace_dirs=[ws_root]
+            )
+            self.assertNotIn("global-patch-rev", inst["agents"])
+            self.assertNotIn("ws-patch-rev", inst["agents"])
+
+            # 3. Manifest-imported workspace agent retains file label local_rev/agent.md for global exclude
+            shared_agents = tmp_path / "shared_agents"
+            (shared_agents / "shared_rev").mkdir(parents=True)
+            (shared_agents / "shared_rev" / "agent.md").write_text(
+                "---\nname: imported-patch-rev\ndescription: Shared rev\n---\n",
+                encoding="utf-8",
+            )
+            ws2 = tmp_path / "repo2"
+            (ws2 / ".git").mkdir(parents=True)
+            (ws2 / ".agents").mkdir(parents=True)
+            (ws2 / ".agents" / "agents.json").write_text(
+                json.dumps({"entries": [{"path": str(shared_agents)}]}),
+                encoding="utf-8",
+            )
+            cfg_dir2 = tmp_path / "home2" / ".gemini" / "config"
+            cfg_dir2.mkdir(parents=True)
+            (cfg_dir2 / "agents.json").write_text(
+                json.dumps({"exclude": ["shared_rev/agent.md"]}), encoding="utf-8"
+            )
+            inst2 = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir2, workspace_dirs=[ws2]
+            )
+            self.assertNotIn("imported-patch-rev", inst2["agents"])
+
+            # 4. Distinct symlinked directory names resolving to same target must not merge and lose alias name
+            alias_root = tmp_path / "aliases"
+            real_skill = tmp_path / "real_skill"
+            real_skill.mkdir()
+            (real_skill / "SKILL.md").write_text(
+                "---\nname: real\ndescription: r\n---\n", encoding="utf-8"
+            )
+            alias_root.mkdir()
+            try:
+                (alias_root / "alpha").symlink_to(real_skill, target_is_directory=True)
+                (alias_root / "beta").symlink_to(real_skill, target_is_directory=True)
+            except OSError:
+                return
+            child_alias_m = tmp_path / "child_alias.json"
+            child_alias_m.write_text(
+                json.dumps({"entries": [{"path": str(alias_root)}]}), encoding="utf-8"
+            )
+            outer_alias_m = tmp_path / "outer_alias.json"
+            outer_alias_m.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {"path": str(child_alias_m), "include_only": ["beta"]}
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            selected = audit_trajectories._collect_json_manifest_dirs(
+                outer_alias_m,
+                fallback_root=tmp_path,
+                marker_relpaths=("SKILL.md",),
+                exact_match=True,
+            )
+            self.assertEqual([d.name for d in selected], ["beta"])
+
+    def test_dec_2026_probe_broken_symlinks_isolated(self):
+        """Broken customization symlinks (including dangling skills/<name>/SKILL.md) are detected cleanly with permission-aware skip on Windows."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            (cfg_dir / "rules").mkdir(parents=True)
+            (cfg_dir / "skills" / "example-skill").mkdir(parents=True)
+            (cfg_dir / "GEMINI.md").write_text("# Core\n", encoding="utf-8")
+            try:
+                (cfg_dir / "rules" / "dangling.md").symlink_to(
+                    tmp_path / "nonexistent_rule.md"
+                )
+                (cfg_dir / "skills" / "dangling-skill").symlink_to(
+                    tmp_path / "nonexistent_skill_dir"
+                )
+                (cfg_dir / "skills" / "example-skill" / "SKILL.md").symlink_to(
+                    tmp_path / "nonexistent_skill_md"
+                )
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlink creation unavailable on this platform: {exc}")
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies({})
+            broken_files = {
+                d["file"]
+                for d in res["discrepancies"]
+                if d.get("type") == "broken_customization_symlink"
+            }
+            self.assertIn(str(cfg_dir / "rules" / "dangling.md"), broken_files)
+            self.assertIn(str(cfg_dir / "skills" / "dangling-skill"), broken_files)
+            self.assertIn(
+                str(cfg_dir / "skills" / "example-skill" / "SKILL.md"), broken_files
+            )
+
+    def test_dec_2026_probe_edge_cases_yaml_manifests_hooks_and_errors(self):
+        """Edge cases: quoted YAML triggers with comments, globs array with comment, empty standalone keys, POSIX PLUGIN_DATA, invalid/deep manifests, direct agent.md, exact matching, and unreadable dirs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            (cfg_dir / "rules").mkdir(parents=True)
+            (cfg_dir / "agents").mkdir(parents=True)
+            (cfg_dir / "plugins" / "posix-plug").mkdir(parents=True)
+
+            # Standalone GEMINI.md with block-scalar description containing indented 'Purpose: ...' is valid
+            (cfg_dir / "GEMINI.md").write_text(
+                "---\ndescription: >-\n  Overview line\n  Purpose: explain workflow\n---\n# Core\n",
+                encoding="utf-8",
+            )
+            # Empty tools: [] in standalone AGENTS.md must still be flagged as unsupported frontmatter
+            (cfg_dir / "AGENTS.md").write_text(
+                "---\ndescription: ok\ntools: []\n---\n# Body\n", encoding="utf-8"
+            )
+            # Quoted trigger with trailing comment is valid always_on (and # inside quotes is preserved)
+            quoted_rule = '---\ntrigger: "always_on" # baseline\ndescription: "C# rules" # note\n---\nAlways active.\n'
+            (cfg_dir / "rules" / "quoted_ok.md").write_text(
+                quoted_rule, encoding="utf-8"
+            )
+            # Glob array with trailing comment AND YAML null globs must both be rejected
+            (cfg_dir / "rules" / "bad_glob_comment.md").write_text(
+                "---\ntrigger: glob\nglobs: [src/*.py] # note\n---\nBad.\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "rules" / "bad_glob_null.md").write_text(
+                "---\ntrigger: glob\nglobs: null\n---\nBad null.\n",
+                encoding="utf-8",
+            )
+            # POSIX "${PLUGIN_DATA}/state" in plugin hook should NOT trigger literal warning on POSIX
+            (cfg_dir / "plugins" / "posix-plug" / "plugin.json").write_text(
+                '{"name": "posix-plug"}', encoding="utf-8"
+            )
+            (cfg_dir / "plugins" / "posix-plug" / "hooks.json").write_text(
+                json.dumps(
+                    {
+                        "cache-hook": {
+                            "SessionStart": [
+                                {
+                                    "command": './scripts/run.sh --cache "${PLUGIN_DATA}/state"'
+                                }
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Invalid JSON rules.json must emit diagnostic and mark rule_totals_incomplete
+            (cfg_dir / "rules.json").write_text("{broken json", encoding="utf-8")
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies({})
+            discs = res["discrepancies"]
+            disc_types = {d["type"] for d in discs}
+            self.assertIn("standalone_rule_frontmatter_unsupported", disc_types)
+            self.assertIn("manifest_json_parse_error", disc_types)
+            self.assertTrue(res["rule_totals_incomplete"])
+            if os.name != "nt":
+                self.assertNotIn("plugin_hook_literal_plugin_root", disc_types)
+
+            # quoted_ok.md must NOT be flagged as invalid_modular_rule_frontmatter, while bad_glob_comment.md and bad_glob_null.md MUST be
+            invalid_mod_files = {
+                Path(d["file"]).name
+                for d in discs
+                if d.get("type") == "invalid_modular_rule_frontmatter"
+            }
+            self.assertNotIn("quoted_ok.md", invalid_mod_files)
+            self.assertIn("bad_glob_comment.md", invalid_mod_files)
+            self.assertIn("bad_glob_null.md", invalid_mod_files)
+            # GEMINI.md with block-scalar indented 'Purpose: ...' must NOT be flagged as unsupported standalone frontmatter
+            standalone_bad_files = {
+                Path(d["file"]).name
+                for d in discs
+                if d.get("type") == "standalone_rule_frontmatter_unsupported"
+            }
+            self.assertNotIn("GEMINI.md", standalone_bad_files)
+            self.assertIn("AGENTS.md", standalone_bad_files)
+
+            # Depth > 8 manifest inheritance emits manifest_inheritance_depth_exceeded & incomplete=True
+            chain_dir = tmp_path / "deep_chain"
+            chain_dir.mkdir(parents=True)
+            for idx in range(10):
+                mf = chain_dir / f"m{idx}.json"
+                if idx < 9:
+                    mf.write_text(
+                        json.dumps(
+                            {
+                                "inherits": [
+                                    {"path": str(chain_dir / f"m{idx + 1}.json")}
+                                ]
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                else:
+                    mf.write_text('{"entries": []}', encoding="utf-8")
+            depth_discs = []
+            _, _, depth_inc = probe_environment._collect_md_manifest_files(
+                chain_dir / "m0.json",
+                discrepancies=depth_discs,
+                return_status=True,
+            )
+            self.assertTrue(depth_inc)
+            self.assertIn(
+                "manifest_inheritance_depth_exceeded",
+                {d["type"] for d in depth_discs},
+            )
+
+            # Exact matching (no wildcard) + distinct direct solo-agent/agent.md + inherited relative path team/reviewer
+            ag_root = tmp_path / "ag_root"
+            (ag_root / "team" / "reviewer").mkdir(parents=True)
+            (ag_root / "team" / "reviewer" / "agent.md").write_text(
+                "---\nname: reviewer\n---\n", encoding="utf-8"
+            )
+            (ag_root / "solo-agent").mkdir(parents=True)
+            (ag_root / "solo-agent" / "agent.md").write_text(
+                "---\nname: solo-agent\n---\n", encoding="utf-8"
+            )
+            (ag_root / "draft-reviewer.md").write_text(
+                "---\nname: draft-reviewer\n---\n", encoding="utf-8"
+            )
+            child_mf = tmp_path / "child_agents.json"
+            child_mf.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": str(ag_root),
+                                "include_only": ["team/reviewer"],
+                            },
+                            {
+                                "path": str(ag_root / "solo-agent" / "agent.md"),
+                                "include_only": ["solo-agent"],
+                            },
+                            {
+                                "path": str(ag_root),
+                                "exclude": ["draft-*"],
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            parent_mf = tmp_path / "parent_agents.json"
+            parent_mf.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {
+                                "path": str(child_mf),
+                                "include_only": [
+                                    "team/reviewer",
+                                    "solo-agent",
+                                    "draft-reviewer",
+                                ],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            found_agents, _ = probe_environment._collect_md_manifest_files(
+                parent_mf, allow_agent_subdirs=True
+            )
+            found_names = {
+                f.parent.name if f.name == "agent.md" else f.stem for f in found_agents
+            }
+            self.assertEqual(found_names, {"reviewer", "solo-agent", "draft-reviewer"})
+
+            # Non-object entry in rules.json and missing inherits target report diagnostics and incomplete=True
+            bad_arr_mf = tmp_path / "bad_arr_rules.json"
+            bad_arr_mf.write_text(
+                json.dumps(
+                    {
+                        "entries": [42],
+                        "inherits": [
+                            {"path": str(tmp_path / "missing_inherited.json")}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad_arr_discs = []
+            _, _, bad_arr_inc = probe_environment._collect_md_manifest_files(
+                bad_arr_mf, discrepancies=bad_arr_discs, return_status=True
+            )
+            self.assertTrue(bad_arr_inc)
+            self.assertIn("invalid_manifest_field", {d["type"] for d in bad_arr_discs})
+            self.assertIn(
+                "missing_inherited_manifest", {d["type"] for d in bad_arr_discs}
+            )
+
+            # Unreadable agents directory reports agent_dir_read_error without crashing
+            unreadable_discs = []
+            with mock.patch.object(
+                Path, "iterdir", side_effect=PermissionError("denied")
+            ):
+                list(
+                    probe_environment._iter_agent_md_files(
+                        cfg_dir / "agents", discrepancies=unreadable_discs
+                    )
+                )
+            self.assertEqual(
+                [d["type"] for d in unreadable_discs], ["agent_dir_read_error"]
+            )
 
 
 class TestRepoSafetyAndPackaging(unittest.TestCase):
@@ -1027,6 +2056,30 @@ class TestRepoSafetyAndPackaging(unittest.TestCase):
         # README CLI table must document --conv, --baseline-since, and --include-subagents
         for flag in ("`--conv`", "`--baseline-since`", "`--include-subagents`"):
             self.assertIn(flag, readme_md, f"Missing {flag} in README.md")
+
+        # Dec 2026 skill/doc alignment: negative trigger, <=24KB SKILL.md body, <=1024-char description, and new hook/rule/manifest contracts
+        m_fm = probe_environment.FRONTMATTER_BLOCK_RE.match(skill_md)
+        self.assertIsNotNone(m_fm)
+        _, fm_scalars, _ = probe_environment._extract_frontmatter_info(skill_md)
+        self.assertIn("Don't use for", fm_scalars.get("description", ""))
+        self.assertLessEqual(len(fm_scalars.get("description", "")), 1024)
+        self.assertLessEqual(
+            len(skill_md[m_fm.end() :].encode("utf-8")),
+            probe_environment.SKILL_BODY_BYTE_CAP,
+        )
+        for token in (
+            "overwriteResult",
+            "continuationActive",
+            "user_markdown",
+            "learning_proposal.md",
+            "rules.json",
+            "agents.json",
+            "marketplace_plugin_notes",
+        ):
+            self.assertIn(token, skill_md, f"Missing {token} in SKILL.md")
+            self.assertIn(
+                token, remed_md, f"Missing {token} in remediation_patterns.md"
+            )
 
 
 class TestAuditScopingAndAttribution(unittest.TestCase):
@@ -3171,9 +4224,9 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 3. skills.json with inherits + entries + include_only + exclude
+            # 3. skills.json with inherits + entries + include_only + exclude (exact literal match, wildcards unsupported)
             shared_skills = tmp_path / "shared_skills"
-            for sname in ("keep-skill", "skip-skill", "exp-alpha"):
+            for sname in ("keep-skill", "skip-skill", "exp-alpha", "drop-exact"):
                 (shared_skills / sname).mkdir(parents=True)
                 (shared_skills / sname / "SKILL.md").write_text(
                     f"---\nname: {sname}\ndescription: d\n---\n", encoding="utf-8"
@@ -3185,8 +4238,12 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                         "entries": [
                             {
                                 "path": str(shared_skills),
-                                "include_only": ["keep-skill", "exp-alpha"],
-                                "exclude": ["exp-*"],
+                                "include_only": [
+                                    "keep-skill",
+                                    "exp-alpha",
+                                    "drop-exact",
+                                ],
+                                "exclude": ["exp-*", "drop-exact"],
                             }
                         ]
                     }
@@ -3233,7 +4290,8 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             self.assertNotIn("bundled-helper", inst["skill_to_plugin"])
             self.assertIn("keep-skill", inst["skills"])
             self.assertNotIn("skip-skill", inst["skills"])
-            self.assertNotIn("exp-alpha", inst["skills"])
+            self.assertIn("exp-alpha", inst["skills"])
+            self.assertNotIn("drop-exact", inst["skills"])
             self.assertIn("ws-only-skill", inst["skills"])
             self.assertTrue(inst["skills"]["agy-customizations"]["enabled"])
             self.assertTrue(inst["skills"]["agy-customizations"].get("builtin"))
@@ -4674,6 +5732,399 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             self.assertEqual(
                 res["total_rule_bytes"], len("FROM_ROOT|@[s](sub_only.md)")
             )
+
+    def test_dec_2026_customization_discovery_dot_agents_cli_extra_skills_and_ws_mcp(
+        self,
+    ):
+        """Dec 2026 discovery: ~/.agents/skills, ~/.gemini/{antigravity-cli/,}skills, plugin.json extra skills, agent.md/agents.json, ws mcp_config.json, and non-gemini isolation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+
+            # 1. Cross-tool ~/.agents/skills + collision where ~/.gemini wins
+            dot_agents_only = tmp_home / ".agents" / "skills" / "cross-tool-skill"
+            (dot_agents_only / "scripts").mkdir(parents=True)
+            (dot_agents_only / "SKILL.md").write_text(
+                "---\nname: cross-tool-skill\ndescription: Cross-tool\n---\n",
+                encoding="utf-8",
+            )
+            (dot_agents_only / "scripts" / "run.py").write_text(
+                "print('ok')\n", encoding="utf-8"
+            )
+
+            dot_agents_collide = tmp_home / ".agents" / "skills" / "collide-skill"
+            dot_agents_collide.mkdir(parents=True)
+            (dot_agents_collide / "SKILL.md").write_text(
+                "---\nname: collide-skill\ndescription: Lower prio\n---\n",
+                encoding="utf-8",
+            )
+            gemini_collide = cfg_dir / "skills" / "collide-skill"
+            gemini_collide.mkdir(parents=True)
+            (gemini_collide / "SKILL.md").write_text(
+                "---\nname: collide-skill\ndescription: Higher prio\n---\n",
+                encoding="utf-8",
+            )
+
+            # 2. CLI Global & Shared skill roots
+            cli_skill = (
+                tmp_home / ".gemini" / "antigravity-cli" / "skills" / "cli-only-skill"
+            )
+            cli_skill.mkdir(parents=True)
+            (cli_skill / "SKILL.md").write_text(
+                "---\nname: cli-only-skill\ndescription: CLI\n---\n",
+                encoding="utf-8",
+            )
+            shared_skill = tmp_home / ".gemini" / "skills" / "shared-gemini-skill"
+            shared_skill.mkdir(parents=True)
+            (shared_skill / "SKILL.md").write_text(
+                "---\nname: shared-gemini-skill\ndescription: Shared\n---\n",
+                encoding="utf-8",
+            )
+
+            # 3. Plugin with extra "skills" directory & folder-based agent (agents/<name>/agent.md)
+            plug_dir = cfg_dir / "plugins" / "acme-cloud"
+            (plug_dir / "extra-skills" / "acme-deploy").mkdir(parents=True)
+            (plug_dir / "agents" / "acme-bot").mkdir(parents=True)
+            (plug_dir / "plugin.json").write_text(
+                json.dumps({"name": "acme-cloud", "skills": ["./extra-skills"]}),
+                encoding="utf-8",
+            )
+            extra_smd = plug_dir / "extra-skills" / "acme-deploy" / "SKILL.md"
+            extra_smd.write_text(
+                "---\nname: acme-deploy\ndescription: Deploy\n---\n",
+                encoding="utf-8",
+            )
+            (plug_dir / "agents" / "acme-bot" / "agent.md").write_text(
+                "---\nname: acme-bot\ndescription: Bot\n---\n",
+                encoding="utf-8",
+            )
+
+            # 4. Workspace .agents/agents/<name>/agent.md, .agents/agents.json, and .agents/mcp_config.json
+            ws_root = tmp_path / "ws"
+            (ws_root / ".git").mkdir(parents=True)
+            (ws_root / ".agents" / "agents" / "ws-folder-agent").mkdir(parents=True)
+            (
+                ws_root / ".agents" / "agents" / "ws-folder-agent" / "agent.md"
+            ).write_text(
+                "---\nname: ws-folder-agent\ndescription: WS\n---\n",
+                encoding="utf-8",
+            )
+            ext_ag_dir = tmp_path / "team-agents"
+            ext_ag_dir.mkdir(parents=True)
+            (ext_ag_dir / "team-reviewer.md").write_text(
+                "---\nname: team-reviewer\ndescription: Team\n---\n",
+                encoding="utf-8",
+            )
+            (ws_root / ".agents" / "agents.json").write_text(
+                json.dumps({"entries": [{"path": str(ext_ag_dir)}]}),
+                encoding="utf-8",
+            )
+            (ws_root / ".agents" / "mcp_config.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "ws-local-mcp": {
+                                "url": "https://mcp.internal.example.com/mcp"
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 5. Transcript exercising extra plugin skill, ~/.agents/skills script, and folder agent
+            brain_root = tmp_path / "brain_store"
+            builtin_collide = brain_root / "builtin" / "skills" / "collide-skill"
+            builtin_collide.mkdir(parents=True)
+            (builtin_collide / "SKILL.md").write_text(
+                "---\nname: collide-skill\ndescription: Builtin lowest prio\n---\n",
+                encoding="utf-8",
+            )
+            conv_dir = brain_root / "brain" / "c-dec26" / ".system_generated" / "logs"
+            conv_dir.mkdir(parents=True)
+            steps = [
+                {
+                    "type": "USER_INPUT",
+                    "source": "USER",
+                    "content": f"<USER_REQUEST>deploy</USER_REQUEST>\nActive Workspaces:\n- {ws_root}",
+                    "timestamp": "2026-12-05T10:00:00Z",
+                },
+                {
+                    "type": "TOOL_CALLS",
+                    "source": "MODEL",
+                    "tool_calls": [
+                        {
+                            "id": "r1",
+                            "name": "read_file",
+                            "args": {"Path": str(extra_smd)},
+                        },
+                        {
+                            "id": "c1",
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": f'python3 "{dot_agents_only / "scripts" / "run.py"}"'
+                            },
+                        },
+                        {
+                            "id": "a1",
+                            "name": "invoke_subagent",
+                            "args": {
+                                "TypeName": "acme-bot",
+                                "Role": "Bot",
+                                "Prompt": "Go",
+                            },
+                        },
+                        {
+                            "id": "m1",
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "ws-local-mcp",
+                                "ToolName": "ping",
+                                "Arguments": {},
+                            },
+                        },
+                    ],
+                },
+                {
+                    "type": "GENERIC",
+                    "source": "MODEL",
+                    "tool_call_id": "r1",
+                    "status": "DONE",
+                    "content": "skill content",
+                },
+                {
+                    "type": "GENERIC",
+                    "source": "MODEL",
+                    "tool_call_id": "c1",
+                    "status": "DONE",
+                    "content": "Command exited with code 0.\nok",
+                },
+                {
+                    "type": "GENERIC",
+                    "source": "MODEL",
+                    "tool_call_id": "a1",
+                    "status": "DONE",
+                    "content": "spawned",
+                },
+                {
+                    "type": "GENERIC",
+                    "source": "MODEL",
+                    "tool_call_id": "m1",
+                    "status": "DONE",
+                    "content": "pong",
+                },
+            ]
+            (conv_dir / "transcript_full.jsonl").write_text(
+                "\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8"
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir,
+                antigravity_dir=brain_root,
+                workspace_dirs=[ws_root],
+            )
+            for expected_skill in (
+                "cross-tool-skill",
+                "collide-skill",
+                "cli-only-skill",
+                "shared-gemini-skill",
+                "acme-cloud:acme-deploy",
+            ):
+                self.assertIn(expected_skill, inst["skills"])
+            # Precedence assertion: personal ~/.gemini/config/skills/collide-skill wins over builtin and ~/.agents/skills
+            self.assertFalse(inst["skills"]["collide-skill"].get("builtin", False))
+            self.assertEqual(
+                inst["skill_paths"].get(gemini_collide.resolve().as_posix()),
+                "collide-skill",
+            )
+            for expected_agent in ("acme-bot", "ws-folder-agent", "team-reviewer"):
+                self.assertIn(expected_agent, inst["agents"])
+            self.assertIn("ws-local-mcp", inst["mcp_servers"])
+
+            convs, _ = audit_trajectories.parse_conversations(
+                [brain_root / "brain"],
+                {},
+                skill_paths=inst["skill_paths"],
+                cli_to_plugin=inst["cli_to_plugin"],
+                auto_exclude_audit=False,
+            )
+            usage = audit_trajectories.aggregate_customization_usage(convs, inst)
+            self.assertEqual(usage["skills"]["acme-cloud:acme-deploy"]["skill_read"], 1)
+            self.assertEqual(usage["skills"]["cross-tool-skill"]["cli_or_script"], 1)
+            self.assertEqual(usage["plugins"]["acme-cloud"]["skill_read"], 1)
+            self.assertEqual(usage["plugins"]["acme-cloud"]["agent"], 1)
+            self.assertEqual(usage["mcp_servers"]["ws-local-mcp"]["mcp"], 1)
+
+            # Isolation check: arbitrary custom config_dir outside .gemini/config must not leak real host ~/.agents/skills
+            isolated_cfg = tmp_path / "isolated_custom_cfg"
+            isolated_cfg.mkdir(parents=True)
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                iso_inst = audit_trajectories.discover_installed_customizations(
+                    config_dir=isolated_cfg, antigravity_dir=brain_root
+                )
+            self.assertNotIn("cross-tool-skill", iso_inst["skills"])
+            self.assertNotIn("cli-only-skill", iso_inst["skills"])
+
+    def test_dec_2026_audit_agent_exclusions_collisions_and_ws_mcp_scoping(self):
+        """Audit discovery applies top-level agents.json exclude globally, enforces exact matching, bounds visits, handles disabled-plugin collisions, unreadable dirs, and order-independent workspace MCP scoping."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_dir = tmp_path / ".gemini" / "config"
+            (cfg_dir / "agents").mkdir(parents=True)
+            (cfg_dir / "plugins" / "off-plug" / "agents" / "reviewer").mkdir(
+                parents=True
+            )
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"plugins": {"off-plug": {"enabled": False}}}),
+                encoding="utf-8",
+            )
+            (cfg_dir / "plugins" / "off-plug" / "plugin.json").write_text(
+                '{"name": "off-plug"}', encoding="utf-8"
+            )
+            (
+                cfg_dir / "plugins" / "off-plug" / "agents" / "reviewer" / "agent.md"
+            ).write_text("---\nname: reviewer\n---\n", encoding="utf-8")
+            (cfg_dir / "agents" / "global-drop.md").write_text(
+                "---\nname: global-drop\n---\n", encoding="utf-8"
+            )
+            (cfg_dir / "agents" / "draft-keep.md").write_text(
+                "---\nname: draft-keep\n---\n", encoding="utf-8"
+            )
+
+            ws_a = tmp_path / "ws_a"
+            ws_b = tmp_path / "ws_b"
+            (ws_a / ".agents" / "agents").mkdir(parents=True)
+            (ws_b / ".agents" / "agents").mkdir(parents=True)
+            (ws_a / ".agents" / "agents" / "reviewer.md").write_text(
+                "---\nname: reviewer\n---\n", encoding="utf-8"
+            )
+            (ws_b / ".agents" / "agents" / "ws-b-only.md").write_text(
+                "---\nname: ws-b-only\n---\n", encoding="utf-8"
+            )
+            # Top-level exclude drops global-drop and ws-b-only in ws_a, while wildcard draft-* must NOT drop draft-keep
+            (ws_a / ".agents" / "agents.json").write_text(
+                json.dumps({"exclude": ["global-drop", "ws-b-only", "draft-*"]}),
+                encoding="utf-8",
+            )
+            # Workspace A enables 'search', Workspace B disables 'search'
+            (ws_a / ".agents" / "mcp_config.json").write_text(
+                json.dumps(
+                    {"mcpServers": {"search": {"url": "https://a.example.com/mcp"}}}
+                ),
+                encoding="utf-8",
+            )
+            (ws_b / ".agents" / "mcp_config.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "search": {
+                                "url": "https://b.example.com/mcp",
+                                "disabled": True,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Single-workspace scan of ws_a hides global-drop via ws_a top-level exclude
+            inst_a = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir, workspace_dirs=[ws_a]
+            )
+            self.assertNotIn("global-drop", inst_a["agents"])
+            self.assertIn("draft-keep", inst_a["agents"])
+
+            inst_ab = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir, workspace_dirs=[ws_a, ws_b]
+            )
+            inst_ba = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir, workspace_dirs=[ws_b, ws_a]
+            )
+            # Disabled plugin agent is overridden by enabled workspace reviewer (and NOT credited to off-plug)
+            self.assertTrue(inst_ab["agents"]["reviewer"]["enabled"])
+            self.assertNotIn("reviewer", inst_ab["agent_to_plugin"])
+            # Workspace A excluding ws-b-only does NOT remove Workspace B's own ws-b-only agent
+            self.assertIn("ws-b-only", inst_ab["agents"])
+            self.assertIn("draft-keep", inst_ab["agents"])
+            # Order-independent workspace MCP scoping & ambiguity marking
+            self.assertEqual(
+                inst_ab["mcp_servers"]["search"]["enabled"],
+                inst_ba["mcp_servers"]["search"]["enabled"],
+            )
+            self.assertTrue(inst_ab["mcp_servers"]["search"]["enabled"])
+            self.assertTrue(inst_ab["mcp_servers"]["search"].get("ambiguous"))
+            self.assertIn("search", inst_ab["ambiguous_mcp_names"])
+
+            # Inherited relative path + flat .md filename include_only + visit budget + missing inherit incomplete
+            ag_root = tmp_path / "team_root"
+            (ag_root / "team" / "auditor").mkdir(parents=True)
+            (ag_root / "team" / "auditor" / "agent.md").write_text(
+                "---\nname: auditor\n---\n", encoding="utf-8"
+            )
+            (ag_root / "flat-bot.md").write_text(
+                "---\nname: flat-bot\n---\n", encoding="utf-8"
+            )
+            child_mf = tmp_path / "child_a.json"
+            child_mf.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": str(ag_root),
+                                "include_only": ["team/auditor", "flat-bot.md"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            parent_mf = tmp_path / "parent_a.json"
+            parent_mf.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {
+                                "path": str(child_mf),
+                                "include_only": ["team/auditor", "flat-bot.md"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            names, _, inc = audit_trajectories._collect_agent_names_from_manifest(
+                parent_mf, return_details=True
+            )
+            self.assertEqual(set(names), {"auditor", "flat-bot"})
+            self.assertFalse(inc)
+            _, _, budget_inc = audit_trajectories._collect_agent_names_from_manifest(
+                parent_mf, max_visits=1, return_details=True
+            )
+            self.assertTrue(budget_inc)
+            missing_inh_mf = tmp_path / "missing_inh_a.json"
+            missing_inh_mf.write_text(
+                json.dumps({"inherits": [{"path": str(tmp_path / "no_such_a.json")}]}),
+                encoding="utf-8",
+            )
+            _, _, missing_inc = audit_trajectories._collect_agent_names_from_manifest(
+                missing_inh_mf, return_details=True
+            )
+            self.assertTrue(missing_inc)
+
+            # Unreadable agents dir does not raise
+            with mock.patch.object(
+                Path, "iterdir", side_effect=PermissionError("denied")
+            ):
+                self.assertEqual(
+                    list(
+                        audit_trajectories._iter_agent_names_from_dir(
+                            cfg_dir / "agents"
+                        )
+                    ),
+                    [],
+                )
 
 
 if __name__ == "__main__":
