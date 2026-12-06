@@ -1626,6 +1626,66 @@ class TestProbeEnvironment(unittest.TestCase):
             self.assertNotIn("global-patch-rev", inst["agents"])
             self.assertNotIn("ws-patch-rev", inst["agents"])
 
+            # 3. Manifest-imported workspace agent retains file label local_rev/agent.md for global exclude
+            shared_agents = tmp_path / "shared_agents"
+            (shared_agents / "shared_rev").mkdir(parents=True)
+            (shared_agents / "shared_rev" / "agent.md").write_text(
+                "---\nname: imported-patch-rev\ndescription: Shared rev\n---\n",
+                encoding="utf-8",
+            )
+            ws2 = tmp_path / "repo2"
+            (ws2 / ".git").mkdir(parents=True)
+            (ws2 / ".agents").mkdir(parents=True)
+            (ws2 / ".agents" / "agents.json").write_text(
+                json.dumps({"entries": [{"path": str(shared_agents)}]}),
+                encoding="utf-8",
+            )
+            cfg_dir2 = tmp_path / "home2" / ".gemini" / "config"
+            cfg_dir2.mkdir(parents=True)
+            (cfg_dir2 / "agents.json").write_text(
+                json.dumps({"exclude": ["shared_rev/agent.md"]}), encoding="utf-8"
+            )
+            inst2 = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir2, workspace_dirs=[ws2]
+            )
+            self.assertNotIn("imported-patch-rev", inst2["agents"])
+
+            # 4. Distinct symlinked directory names resolving to same target must not merge and lose alias name
+            alias_root = tmp_path / "aliases"
+            real_skill = tmp_path / "real_skill"
+            real_skill.mkdir()
+            (real_skill / "SKILL.md").write_text(
+                "---\nname: real\ndescription: r\n---\n", encoding="utf-8"
+            )
+            alias_root.mkdir()
+            try:
+                (alias_root / "alpha").symlink_to(real_skill, target_is_directory=True)
+                (alias_root / "beta").symlink_to(real_skill, target_is_directory=True)
+            except OSError:
+                return
+            child_alias_m = tmp_path / "child_alias.json"
+            child_alias_m.write_text(
+                json.dumps({"entries": [{"path": str(alias_root)}]}), encoding="utf-8"
+            )
+            outer_alias_m = tmp_path / "outer_alias.json"
+            outer_alias_m.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {"path": str(child_alias_m), "include_only": ["beta"]}
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            selected = audit_trajectories._collect_json_manifest_dirs(
+                outer_alias_m,
+                fallback_root=tmp_path,
+                marker_relpaths=("SKILL.md",),
+                exact_match=True,
+            )
+            self.assertEqual([d.name for d in selected], ["beta"])
+
     def test_dec_2026_probe_broken_symlinks_isolated(self):
         """Broken customization symlinks (including dangling skills/<name>/SKILL.md) are detected cleanly with permission-aware skip on Windows."""
         with tempfile.TemporaryDirectory() as tmp:
