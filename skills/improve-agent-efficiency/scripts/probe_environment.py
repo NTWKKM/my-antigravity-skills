@@ -173,14 +173,40 @@ NATIVE_PLUGIN_MANIFEST_RELPATHS = (
 )
 
 
+def _strip_yaml_trailing_comment(val):
+    """Strip an unquoted trailing YAML comment (# ...) while preserving # inside quotes."""
+    if not val:
+        return val
+    in_quote = None
+    i = 0
+    n = len(val)
+    while i < n:
+        ch = val[i]
+        if in_quote:
+            if in_quote == '"' and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if in_quote == "'" and ch == "'" and i + 1 < n and val[i + 1] == "'":
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'") and (i == 0 or val[i - 1].isspace()):
+                in_quote = ch
+            elif ch == "#" and (i == 0 or val[i - 1].isspace()):
+                return val[:i].rstrip()
+        i += 1
+    return val.rstrip()
+
+
 def _strip_unquoted_yaml_comment(val):
     if not val:
         return val
-    if val[0] in ('"', "'"):
-        return val.strip("\"'")
-    if " #" in val:
-        val = val.split(" #", 1)[0].rstrip()
-    return val.strip("\"'")
+    cleaned = _strip_yaml_trailing_comment(val).strip()
+    if len(cleaned) >= 2 and cleaned[0] in ('"', "'") and cleaned[-1] == cleaned[0]:
+        return cleaned[1:-1]
+    return cleaned.strip("\"'")
 
 
 def _extract_frontmatter_info(text):
@@ -190,15 +216,24 @@ def _extract_frontmatter_info(text):
         return False, {}, []
     raw_fm = m.group(1)
     scalars = {}
+    declared_keys = set()
     tools_list = []
     active_list_key = None
+    block_scalar_indent = None
     for line in raw_fm.splitlines():
         stripped = line.strip()
+        if block_scalar_indent is not None:
+            if not stripped:
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if indent > block_scalar_indent:
+                continue
+            block_scalar_indent = None
         if not stripped or stripped.startswith("#"):
             continue
         if active_list_key is not None:
             if stripped.startswith("- "):
-                item = stripped[2:].strip().strip("\"'")
+                item = _strip_unquoted_yaml_comment(stripped[2:].strip())
                 if active_list_key == "tools" and item:
                     tools_list.append(item)
                 elif active_list_key in ("globs", "glob"):
@@ -206,29 +241,46 @@ def _extract_frontmatter_info(text):
                 continue
             elif not line[:1].isspace():
                 active_list_key = None
-        if ":" in stripped and not stripped.startswith("- "):
+        if ":" in stripped and not stripped.startswith("- ") and not line[:1].isspace():
             k, v = stripped.split(":", 1)
             key = k.strip().lower()
-            val = v.strip()
+            raw_val = _strip_yaml_trailing_comment(v.strip())
+            if key:
+                declared_keys.add(key)
+            if raw_val and raw_val[0] in (">", "|") and len(raw_val) <= 3:
+                block_scalar_indent = len(line) - len(line.lstrip(" "))
+                scalars[key] = raw_val
+                continue
             if key == "tools":
-                if val.startswith("[") and val.endswith("]"):
-                    for part in val[1:-1].split(","):
+                if raw_val.startswith("[") and raw_val.endswith("]"):
+                    for part in raw_val[1:-1].split(","):
                         p_clean = part.strip().strip("\"'")
                         if p_clean:
                             tools_list.append(p_clean)
-                elif not val:
+                elif not raw_val:
                     active_list_key = "tools"
             elif key in ("globs", "glob") and (
-                (val.startswith("[") and val.endswith("]")) or not val
+                (raw_val.startswith("[") and raw_val.endswith("]")) or not raw_val
             ):
-                if val.startswith("[") and val.endswith("]"):
+                if raw_val.startswith("[") and raw_val.endswith("]"):
                     scalars["__globs_is_list__"] = "true"
-                    scalars[key] = val
+                    scalars[key] = raw_val
                 else:
                     scalars[key] = ""
                     active_list_key = key
             else:
-                scalars[key] = _strip_unquoted_yaml_comment(val)
+                if key in ("globs", "glob") and raw_val.lower() in (
+                    "null",
+                    "~",
+                    "true",
+                    "false",
+                ):
+                    scalars["__globs_non_string__"] = "true"
+                    scalars[key] = ""
+                else:
+                    scalars[key] = _strip_unquoted_yaml_comment(v.strip())
+    if declared_keys:
+        scalars["__declared_keys__"] = sorted(declared_keys)
     return True, scalars, tools_list
 
 
@@ -1042,17 +1094,21 @@ def _audit_hooks_file(hooks_path, discrepancies, is_plugin_hook=False):
                     "remediation": "Use systemMessage ({'systemMessage': {'systemMessage': '...'}}) instead of deprecated ephemeralMessage.",
                 }
             )
-        if is_plugin_hook and (
-            "${PLUGIN_ROOT}" in cmd_str or "${PLUGIN_DATA}" in cmd_str
-        ):
-            discrepancies.append(
-                {
-                    "type": "plugin_hook_literal_plugin_root",
-                    "file": str(hooks_path),
-                    "finding": f"Plugin hook '{hook_name}' ({ev_key}) embeds ${{PLUGIN_ROOT}} or ${{PLUGIN_DATA}} in command; Antigravity executes plugin hooks with cwd=<plugin_dir> without template substitution.",
-                    "remediation": 'Reference bundled scripts via relative paths (e.g., "./scripts/check.sh") and read $PLUGIN_DATA from the shell environment.',
-                }
+        if is_plugin_hook:
+            has_plugin_root_tpl = "${PLUGIN_ROOT}" in cmd_str
+            has_unexpanded_plugin_data = "${PLUGIN_DATA}" in cmd_str and (
+                os.name == "nt"
+                or re.search(r"'[^']*\$\{PLUGIN_DATA\}[^']*'", cmd_str) is not None
             )
+            if has_plugin_root_tpl or has_unexpanded_plugin_data:
+                discrepancies.append(
+                    {
+                        "type": "plugin_hook_literal_plugin_root",
+                        "file": str(hooks_path),
+                        "finding": f"Plugin hook '{hook_name}' ({ev_key}) embeds literal ${{PLUGIN_ROOT}} or unexpanded ${{PLUGIN_DATA}} in command; Antigravity executes plugin hooks with cwd=<plugin_dir> without template substitution (and Windows cmd /c or single quotes do not expand ${{...}}).",
+                        "remediation": 'Reference bundled scripts via relative paths (e.g., "./scripts/check.sh") and read $PLUGIN_DATA (or %PLUGIN_DATA% on Windows) from the shell environment.',
+                    }
+                )
 
     for hook_name, spec in data.items():
         if not isinstance(spec, dict):
@@ -1221,8 +1277,20 @@ def _audit_mcp_config(mcp_path, binaries, discrepancies, plugin_root=None):
         cmd = scfg.get("command")
         if isinstance(cmd, str) and cmd.strip():
             raw_cmd = cmd.strip()
-            if plugin_root is not None and "${PLUGIN_ROOT}" in raw_cmd:
-                raw_cmd = raw_cmd.replace("${PLUGIN_ROOT}", str(plugin_root))
+            if plugin_root is not None and (
+                "${PLUGIN_ROOT}" in raw_cmd or "${PLUGIN_DATA}" in raw_cmd
+            ):
+                discrepancies.append(
+                    {
+                        "type": "plugin_mcp_unsupported_command_placeholder",
+                        "file": str(mcp_path),
+                        "server": sname,
+                        "tool": raw_cmd,
+                        "finding": f"Plugin MCP server '{sname}' uses ${{PLUGIN_ROOT}}/${{PLUGIN_DATA}} in 'command'; Antigravity documents expansion for 'args', 'cwd', and 'env' rather than 'command'.",
+                        "remediation": f"Invoke a runtime binary (e.g. 'python3' or 'node') in 'command' and pass '${{PLUGIN_ROOT}}/...' in 'args' for server '{sname}'.",
+                    }
+                )
+                continue
             expanded = os.path.expanduser(raw_cmd)
             if os.path.sep in expanded or (
                 os.path.altsep and os.path.altsep in expanded
@@ -1246,18 +1314,33 @@ def _audit_mcp_config(mcp_path, binaries, discrepancies, plugin_root=None):
                 )
 
 
-def _iter_agent_md_files(adir):
+def _iter_agent_md_files(adir, discrepancies=None):
     """Yield custom agent Markdown files from adir/*.md and adir/*/agent.md."""
     if not adir.exists() or not adir.is_dir():
         return
-    for af in sorted(adir.glob("*.md")):
-        if af.is_file():
-            yield af
-    for sub in sorted(adir.iterdir()):
-        if sub.is_dir():
-            nested = sub / "agent.md"
-            if nested.exists() and nested.is_file():
-                yield nested
+    try:
+        children = sorted(adir.iterdir())
+    except OSError as exc:
+        if discrepancies is not None:
+            discrepancies.append(
+                {
+                    "type": "agent_dir_read_error",
+                    "file": str(adir),
+                    "finding": f"Could not list custom agents directory '{adir}': {exc}",
+                    "remediation": f"Check directory permissions on '{adir}' so custom agents can be audited.",
+                }
+            )
+        return
+    for child in children:
+        try:
+            if child.is_file() and child.suffix.lower() == ".md":
+                yield child
+            elif child.is_dir():
+                nested = child / "agent.md"
+                if nested.exists() and nested.is_file():
+                    yield nested
+        except OSError:
+            continue
 
 
 def _audit_custom_agent_files(agent_files, discrepancies, seen=None):
@@ -1315,7 +1398,7 @@ def _audit_custom_agents(agent_dirs, discrepancies):
 
 
 def _matches_md_item(rel_or_name, patterns):
-    """Match a Markdown rule/agent file against manifest filter patterns with or without .md."""
+    """Exact-match a Markdown rule/agent file against manifest filter patterns with or without .md (wildcards unsupported)."""
     norm = rel_or_name.replace("\\", "/").strip("/")
     candidates = {norm}
     if norm.lower().endswith(".md"):
@@ -1324,10 +1407,21 @@ def _matches_md_item(rel_or_name, patterns):
     candidates.add(base)
     if base.lower().endswith(".md"):
         candidates.add(base[:-3])
-    return any(_matches_any_pattern(c, patterns) for c in candidates if c)
+    norm_patterns = set()
+    for pat in patterns or ():
+        if not isinstance(pat, str):
+            continue
+        p_norm = pat.replace("\\", "/").strip("/")
+        if p_norm:
+            norm_patterns.add(p_norm)
+    return any(c in norm_patterns for c in candidates if c)
 
 
-def _collect_md_manifest_files(
+def _matches_md_labels(labels, patterns):
+    return any(_matches_md_item(lbl, patterns) for lbl in labels if lbl)
+
+
+def _collect_md_manifest_entries(
     manifest_file,
     fallback_root=None,
     allow_agent_subdirs=False,
@@ -1337,23 +1431,47 @@ def _collect_md_manifest_files(
     _state=None,
     max_visits=MAX_MANIFEST_VISITS,
 ):
-    """Resolve .md files (and optional <name>/agent.md folders) from rules.json or agents.json."""
+    """Resolve (Path, labels) entries from rules.json or agents.json, preserving relative paths across inherits."""
     if _state is None:
         _state = {
             "visits": 0,
             "max_visits": max_visits,
             "budget_exceeded": False,
             "reported_budget_exceeded": False,
+            "reported_depth_exceeded": False,
+            "incomplete": False,
         }
-    if (
-        _depth > 8
-        or _state["budget_exceeded"]
-        or not manifest_file.exists()
-        or not manifest_file.is_file()
-    ):
+    if _depth > 8:
+        _state["incomplete"] = True
+        if discrepancies is not None and not _state["reported_depth_exceeded"]:
+            _state["reported_depth_exceeded"] = True
+            discrepancies.append(
+                {
+                    "type": "manifest_inheritance_depth_exceeded",
+                    "file": str(manifest_file),
+                    "finding": f"{manifest_file.name} exceeded the 8-level manifest inheritance depth limit; discovery is incomplete.",
+                    "remediation": f"Flatten nested 'inherits' chains in {manifest_file.name} to <= 8 levels.",
+                }
+            )
+        return [], []
+    if _state["budget_exceeded"]:
+        return [], []
+    if not manifest_file.exists() or not manifest_file.is_file():
+        if _depth > 0:
+            _state["incomplete"] = True
+            if discrepancies is not None:
+                discrepancies.append(
+                    {
+                        "type": "missing_inherited_manifest",
+                        "file": str(manifest_file),
+                        "finding": f"Inherited manifest '{manifest_file}' does not exist; discovery is incomplete.",
+                        "remediation": f"Fix or remove the broken 'inherits' path referencing '{manifest_file}'.",
+                    }
+                )
         return [], []
     if _state["visits"] >= _state["max_visits"]:
         _state["budget_exceeded"] = True
+        _state["incomplete"] = True
         if discrepancies is not None and not _state["reported_budget_exceeded"]:
             _state["reported_budget_exceeded"] = True
             discrepancies.append(
@@ -1378,9 +1496,29 @@ def _collect_md_manifest_files(
 
     try:
         data = json.loads(manifest_file.read_text(encoding="utf-8", errors="ignore"))
-    except Exception:
+    except Exception as exc:
+        _state["incomplete"] = True
+        if discrepancies is not None:
+            discrepancies.append(
+                {
+                    "type": "manifest_json_parse_error",
+                    "file": str(manifest_file),
+                    "finding": f"Could not parse {manifest_file.name}: {exc}",
+                    "remediation": f"Fix JSON syntax in {manifest_file.name}.",
+                }
+            )
         return [], []
     if not isinstance(data, dict):
+        _state["incomplete"] = True
+        if discrepancies is not None:
+            discrepancies.append(
+                {
+                    "type": "manifest_json_parse_error",
+                    "file": str(manifest_file),
+                    "finding": f"{manifest_file.name} root must be a JSON object.",
+                    "remediation": f"Replace root value in {manifest_file.name} with a JSON object.",
+                }
+            )
         return [], []
 
     def _validate_list(obj, key, label):
@@ -1389,6 +1527,7 @@ def _collect_md_manifest_files(
         val = obj[key]
         if isinstance(val, list) and all(isinstance(x, str) for x in val):
             return val, True
+        _state["incomplete"] = True
         if discrepancies is not None:
             discrepancies.append(
                 {
@@ -1400,22 +1539,63 @@ def _collect_md_manifest_files(
             )
         return [], False
 
+    def _validate_object_array(obj, key):
+        if key not in obj:
+            return []
+        val = obj[key]
+        if isinstance(val, list):
+            valid_items = []
+            has_bad = False
+            for item in val:
+                if isinstance(item, dict):
+                    valid_items.append(item)
+                else:
+                    has_bad = True
+            if has_bad:
+                _state["incomplete"] = True
+                if discrepancies is not None:
+                    discrepancies.append(
+                        {
+                            "type": "invalid_manifest_field",
+                            "file": str(manifest_file),
+                            "finding": f"{manifest_file.name} field '{key}' contains non-object item(s).",
+                            "remediation": f"Ensure every element in '{key}' in {manifest_file.name} is a JSON object.",
+                        }
+                    )
+            return valid_items
+        _state["incomplete"] = True
+        if discrepancies is not None:
+            discrepancies.append(
+                {
+                    "type": "invalid_manifest_field",
+                    "file": str(manifest_file),
+                    "finding": f"{manifest_file.name} field '{key}' must be a JSON array of objects.",
+                    "remediation": f"Update '{key}' in {manifest_file.name} to a JSON array.",
+                }
+            )
+        return []
+
     top_exclude, _ = _validate_list(data, "exclude", "exclude")
     discovered = []
-    seen = set()
+    seen = {}
 
-    def _add_file(fpath):
+    def _add_file(fpath, labels):
         try:
             rf = str(fpath.resolve())
         except OSError:
             rf = str(fpath)
+        clean_labels = tuple(dict.fromkeys(lbl for lbl in labels if lbl))
         if rf not in seen:
-            seen.add(rf)
-            discovered.append(fpath)
+            idx = len(discovered)
+            seen[rf] = idx
+            discovered.append((fpath, clean_labels))
+        else:
+            idx = seen[rf]
+            prev_path, prev_labels = discovered[idx]
+            merged = tuple(dict.fromkeys(prev_labels + clean_labels))
+            discovered[idx] = (prev_path, merged)
 
-    inherits_list = (
-        data.get("inherits") if isinstance(data.get("inherits"), list) else []
-    )
+    inherits_list = _validate_object_array(data, "inherits")
     for inh in inherits_list:
         if _state["budget_exceeded"] or not isinstance(inh, dict):
             continue
@@ -1428,7 +1608,7 @@ def _collect_md_manifest_files(
         )
         if inh_path is None:
             continue
-        child_files, _ = _collect_md_manifest_files(
+        child_entries, _ = _collect_md_manifest_entries(
             inh_path,
             fallback_root=fallback_root,
             allow_agent_subdirs=allow_agent_subdirs,
@@ -1438,17 +1618,22 @@ def _collect_md_manifest_files(
             _state=_state,
             max_visits=max_visits,
         )
-        for cf in child_files:
-            label = cf.parent.name if cf.name.lower() == "agent.md" else cf.name
-            if inc_only and not _matches_md_item(label, inc_only):
+        for cf, child_labels in child_entries:
+            base_label = (
+                cf.parent.name
+                if (allow_agent_subdirs and cf.name.lower() == "agent.md")
+                else cf.name
+            )
+            all_labels = tuple(dict.fromkeys((base_label,) + tuple(child_labels)))
+            if inc_only and not _matches_md_labels(all_labels, inc_only):
                 continue
-            if exc_list and _matches_md_item(label, exc_list):
+            if exc_list and _matches_md_labels(all_labels, exc_list):
                 continue
-            if top_exclude and _matches_md_item(label, top_exclude):
+            if top_exclude and _matches_md_labels(all_labels, top_exclude):
                 continue
-            _add_file(cf)
+            _add_file(cf, all_labels)
 
-    entries_list = data.get("entries") if isinstance(data.get("entries"), list) else []
+    entries_list = _validate_object_array(data, "entries")
     for ent in entries_list:
         if not isinstance(ent, dict):
             continue
@@ -1462,49 +1647,69 @@ def _collect_md_manifest_files(
         if ent_path is None or not ent_path.exists():
             continue
         if ent_path.is_file() and ent_path.suffix.lower() == ".md":
-            label = ent_path.name
-            if inc_only and not _matches_md_item(label, inc_only):
+            label = (
+                ent_path.parent.name
+                if (allow_agent_subdirs and ent_path.name.lower() == "agent.md")
+                else ent_path.name
+            )
+            labels = [label]
+            raw_ent_str = str(ent.get("path") or "").replace("\\", "/").strip("/")
+            if "/" in raw_ent_str:
+                labels.append(raw_ent_str)
+                for marker in ("rules/", "agents/"):
+                    idx = raw_ent_str.lower().find(marker)
+                    if idx != -1:
+                        sub_rel = raw_ent_str[idx + len(marker) :]
+                        if sub_rel:
+                            labels.append(sub_rel)
+            labels = tuple(dict.fromkeys(labels))
+            if inc_only and not _matches_md_labels(labels, inc_only):
                 continue
-            if exc_list and _matches_md_item(label, exc_list):
+            if exc_list and _matches_md_labels(labels, exc_list):
                 continue
-            if top_exclude and _matches_md_item(label, top_exclude):
+            if top_exclude and _matches_md_labels(labels, top_exclude):
                 continue
-            _add_file(ent_path)
+            _add_file(ent_path, labels)
             continue
         if not ent_path.is_dir():
             continue
         if allow_agent_subdirs and (ent_path / "agent.md").is_file():
             af = ent_path / "agent.md"
-            label = ent_path.name
+            labels = (ent_path.name,)
             if (
-                (not inc_only or _matches_md_item(label, inc_only))
-                and not (exc_list and _matches_md_item(label, exc_list))
-                and not (top_exclude and _matches_md_item(label, top_exclude))
+                (not inc_only or _matches_md_labels(labels, inc_only))
+                and not (exc_list and _matches_md_labels(labels, exc_list))
+                and not (top_exclude and _matches_md_labels(labels, top_exclude))
             ):
-                _add_file(af)
+                _add_file(af, labels)
             continue
 
         nested_inc = [p for p in inc_only if "/" in p or "\\" in p]
         flat_inc = [p for p in inc_only if "/" not in p and "\\" not in p]
         if not inc_only or flat_inc:
-            cands = (
-                list(_iter_agent_md_files(ent_path))
-                if allow_agent_subdirs
-                else sorted(f for f in ent_path.glob("*.md") if f.is_file())
-            )
+            if allow_agent_subdirs:
+                cands = list(
+                    _iter_agent_md_files(ent_path, discrepancies=discrepancies)
+                )
+            else:
+                try:
+                    cands = sorted(f for f in ent_path.glob("*.md") if f.is_file())
+                except OSError:
+                    cands = []
             for cf in cands:
                 label = (
                     cf.parent.name
                     if (allow_agent_subdirs and cf.name.lower() == "agent.md")
                     else cf.name
                 )
-                if inc_only and not _matches_md_item(label, flat_inc):
+                labels = (label,)
+                if inc_only and not _matches_md_labels(labels, flat_inc):
                     continue
-                if exc_list and _matches_md_item(label, exc_list):
+                if exc_list and _matches_md_labels(labels, exc_list):
                     continue
-                if top_exclude and _matches_md_item(label, top_exclude):
+                if top_exclude and _matches_md_labels(labels, top_exclude):
                     continue
-                _add_file(cf)
+                _add_file(cf, labels)
 
         if nested_inc:
             try:
@@ -1533,17 +1738,60 @@ def _collect_md_manifest_files(
                     continue
                 if not cand.is_file() or cand.suffix.lower() != ".md":
                     continue
-                if exc_list and _matches_md_item(rel_norm, exc_list):
+                base_label = (
+                    cand.parent.name
+                    if (allow_agent_subdirs and cand.name.lower() == "agent.md")
+                    else cand.name
+                )
+                labels = (rel_norm, base_label)
+                if exc_list and _matches_md_labels(labels, exc_list):
                     continue
-                if top_exclude and _matches_md_item(rel_norm, top_exclude):
+                if top_exclude and _matches_md_labels(labels, top_exclude):
                     continue
-                _add_file(cand)
+                _add_file(cand, labels)
 
     return discovered, top_exclude
 
 
+def _collect_md_manifest_files(
+    manifest_file,
+    fallback_root=None,
+    allow_agent_subdirs=False,
+    _visited=None,
+    _depth=0,
+    discrepancies=None,
+    _state=None,
+    max_visits=MAX_MANIFEST_VISITS,
+    return_status=False,
+):
+    """Resolve .md files (and optional <name>/agent.md folders) from rules.json or agents.json."""
+    if _state is None:
+        _state = {
+            "visits": 0,
+            "max_visits": max_visits,
+            "budget_exceeded": False,
+            "reported_budget_exceeded": False,
+            "reported_depth_exceeded": False,
+            "incomplete": False,
+        }
+    entries, top_exclude = _collect_md_manifest_entries(
+        manifest_file,
+        fallback_root=fallback_root,
+        allow_agent_subdirs=allow_agent_subdirs,
+        _visited=_visited,
+        _depth=_depth,
+        discrepancies=discrepancies,
+        _state=_state,
+        max_visits=max_visits,
+    )
+    files = [fp for fp, _ in entries]
+    if return_status:
+        return files, top_exclude, bool(_state.get("incomplete"))
+    return files, top_exclude
+
+
 def _check_broken_symlinks(file_candidates, dir_candidates, discrepancies):
-    """Detect dangling customization symlinks across rules, skills, and plugins."""
+    """Detect dangling customization symlinks across rules, skills, agents, and plugins."""
     seen = set()
 
     def _inspect(p):
@@ -1571,9 +1819,16 @@ def _check_broken_symlinks(file_candidates, dir_candidates, discrepancies):
     for dc in dir_candidates:
         _inspect(dc)
         if dc.exists() and dc.is_dir():
+            is_skills_root = dc.name == "skills"
+            is_agents_root = dc.name == "agents"
             try:
                 for child in sorted(dc.iterdir()):
                     _inspect(child)
+                    if child.exists() and child.is_dir():
+                        if is_skills_root:
+                            _inspect(child / "SKILL.md")
+                        elif is_agents_root:
+                            _inspect(child / "agent.md")
             except OSError:
                 pass
 
@@ -1648,6 +1903,12 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
         root_agents_path,
         gemini_config_path,
         agents_config_path,
+        config_root / "rules.json",
+        config_root / "skills.json",
+        config_root / "agents.json",
+        config_root / "plugins.json",
+        config_root / "hooks.json",
+        config_root / "mcp_config.json",
     ]
     symlink_dirs = [
         config_root / "rules",
@@ -1662,7 +1923,16 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
         symlink_files.extend([ws_anc / "GEMINI.md", ws_anc / "AGENTS.md"])
         for dot in WORKSPACE_DOT_DIRS:
             symlink_files.extend(
-                [ws_anc / dot / "GEMINI.md", ws_anc / dot / "AGENTS.md"]
+                [
+                    ws_anc / dot / "GEMINI.md",
+                    ws_anc / dot / "AGENTS.md",
+                    ws_anc / dot / "rules.json",
+                    ws_anc / dot / "skills.json",
+                    ws_anc / dot / "agents.json",
+                    ws_anc / dot / "plugins.json",
+                    ws_anc / dot / "hooks.json",
+                    ws_anc / dot / "mcp_config.json",
+                ]
             )
             symlink_dirs.extend(
                 [
@@ -1694,6 +1964,7 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
     rule_entries = []
     seen_paths = set()
     global_rule_excludes = []
+    manifest_incomplete_files = []
 
     def _add_rule(cand, is_standalone, from_marketplace=False):
         if cand.exists() and cand.is_file():
@@ -1719,11 +1990,14 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
             is_std = rf_cand.name.upper() in ("AGENTS.MD", "GEMINI.MD")
             _add_rule(rf_cand, is_std, False)
 
-    manifest_rules, g_exc = _collect_md_manifest_files(
+    manifest_rules, g_exc, g_rules_incomplete = _collect_md_manifest_files(
         config_root / "rules.json",
         fallback_root=config_root,
         discrepancies=discrepancies,
+        return_status=True,
     )
+    if g_rules_incomplete:
+        manifest_incomplete_files.append(str(config_root / "rules.json"))
     global_rule_excludes.extend(g_exc)
     for rf_cand in manifest_rules:
         is_std = rf_cand.name.upper() in ("AGENTS.MD", "GEMINI.MD")
@@ -1748,21 +2022,34 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                 for rf_cand in sorted(ws_rules_dir.glob("*.md")):
                     is_std = rf_cand.name.upper() in ("AGENTS.MD", "GEMINI.MD")
                     _add_rule(rf_cand, is_std, False)
-            ws_manifest_rules, ws_exc = _collect_md_manifest_files(
-                ws_anc / dot / "rules.json",
+            ws_rules_manifest = ws_anc / dot / "rules.json"
+            ws_manifest_rules, ws_exc, ws_rules_incomplete = _collect_md_manifest_files(
+                ws_rules_manifest,
                 fallback_root=ws_roots[0] if ws_roots else ws_anc,
                 discrepancies=discrepancies,
+                return_status=True,
             )
+            if ws_rules_incomplete:
+                manifest_incomplete_files.append(str(ws_rules_manifest))
             global_rule_excludes.extend(ws_exc)
             for rf_cand in ws_manifest_rules:
                 is_std = rf_cand.name.upper() in ("AGENTS.MD", "GEMINI.MD")
                 _add_rule(rf_cand, is_std, False)
 
     if global_rule_excludes:
+
+        def _rule_matches_exclude(rf_path):
+            cands = [rf_path.name]
+            rf_posix = str(rf_path).replace("\\", "/")
+            idx = rf_posix.lower().rfind("/rules/")
+            if idx != -1:
+                cands.append(rf_posix[idx + len("/rules/") :])
+            return _matches_md_labels(cands, global_rule_excludes)
+
         rule_entries = [
             (rf, is_std, from_mp)
             for (rf, is_std, from_mp) in rule_entries
-            if is_std or not _matches_md_item(rf.name, global_rule_excludes)
+            if is_std or not _rule_matches_exclude(rf)
         ]
 
     # Audit lifecycle hooks across global, enabled plugins, and workspace roots
@@ -1787,14 +2074,14 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                 _audit_hooks_file(hf, sink, is_plugin_hook=is_plug_hook)
 
     # Audit MCP configs across global, enabled plugins, and workspace roots
-    mcp_specs = [(config_root / "mcp_config.json", None)]
+    mcp_specs = [(config_root / "mcp_config.json", None, False)]
     for p in enabled_plugin_dirs:
-        mcp_specs.append((p / "mcp_config.json", p))
+        mcp_specs.append((p / "mcp_config.json", p, _is_mp_dir(p)))
     for ws_anc in workspace_chain:
         for dot in WORKSPACE_DOT_DIRS:
-            mcp_specs.append((ws_anc / dot / "mcp_config.json", None))
+            mcp_specs.append((ws_anc / dot / "mcp_config.json", None, False))
     seen_mcp = set()
-    for mf, plug_root in mcp_specs:
+    for mf, plug_root, from_mp in mcp_specs:
         if mf.exists() and mf.is_file():
             try:
                 rmf = str(mf.resolve())
@@ -1802,35 +2089,63 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                 rmf = str(mf)
             if rmf not in seen_mcp:
                 seen_mcp.add(rmf)
-                _audit_mcp_config(mf, binaries, discrepancies, plugin_root=plug_root)
+                mcp_sink = marketplace_notes if from_mp else discrepancies
+                _audit_mcp_config(mf, binaries, mcp_sink, plugin_root=plug_root)
 
     # Audit custom agent definitions (separating read-only Marketplace bundles from user/workspace/local agents)
     seen_agents = set()
-    local_agent_files = list(_iter_agent_md_files(config_root / "agents"))
-    cfg_manifest_agents, _ = _collect_md_manifest_files(
+    agent_top_excludes = []
+    local_agent_files = list(
+        _iter_agent_md_files(config_root / "agents", discrepancies=discrepancies)
+    )
+    cfg_manifest_agents, cfg_agent_exc = _collect_md_manifest_files(
         config_root / "agents.json",
         fallback_root=config_root,
         allow_agent_subdirs=True,
         discrepancies=discrepancies,
     )
+    agent_top_excludes.extend(cfg_agent_exc)
     local_agent_files.extend(cfg_manifest_agents)
     mp_agent_files = []
     for p in enabled_plugin_dirs:
-        p_agents = list(_iter_agent_md_files(p / "agents"))
-        if _is_mp_dir(p):
+        from_mp = _is_mp_dir(p)
+        p_agents = list(
+            _iter_agent_md_files(
+                p / "agents",
+                discrepancies=marketplace_notes if from_mp else discrepancies,
+            )
+        )
+        if from_mp:
             mp_agent_files.extend(p_agents)
         else:
             local_agent_files.extend(p_agents)
     for ws_anc in workspace_chain:
         for dot in WORKSPACE_DOT_DIRS:
-            local_agent_files.extend(_iter_agent_md_files(ws_anc / dot / "agents"))
-            ws_manifest_agents, _ = _collect_md_manifest_files(
+            local_agent_files.extend(
+                _iter_agent_md_files(
+                    ws_anc / dot / "agents", discrepancies=discrepancies
+                )
+            )
+            ws_manifest_agents, ws_agent_exc = _collect_md_manifest_files(
                 ws_anc / dot / "agents.json",
                 fallback_root=ws_roots[0] if ws_roots else ws_anc,
                 allow_agent_subdirs=True,
                 discrepancies=discrepancies,
             )
+            agent_top_excludes.extend(ws_agent_exc)
             local_agent_files.extend(ws_manifest_agents)
+    if agent_top_excludes:
+
+        def _agent_not_excluded(af_path):
+            lbl = (
+                af_path.parent.name
+                if af_path.name.lower() == "agent.md"
+                else af_path.name
+            )
+            return not _matches_md_item(lbl, agent_top_excludes)
+
+        local_agent_files = [af for af in local_agent_files if _agent_not_excluded(af)]
+        mp_agent_files = [af for af in mp_agent_files if _agent_not_excluded(af)]
     _audit_custom_agent_files(local_agent_files, discrepancies, seen=seen_agents)
     _audit_custom_agent_files(mp_agent_files, marketplace_notes, seen=seen_agents)
 
@@ -1872,7 +2187,7 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
             cand_sroot = pdir / rel_sdir
             try:
                 cand_sroot.resolve().relative_to(pdir.resolve())
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 continue
             if cand_sroot.exists() and cand_sroot.is_dir():
                 for smd in sorted(cand_sroot.glob("*/SKILL.md")):
@@ -1912,9 +2227,11 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
             "always_on_rule_bytes": 0,
             "conditional_rule_bytes": 0,
             "estimated_rule_tokens": 0,
-            "rule_totals_incomplete": False,
+            "rule_totals_incomplete": bool(manifest_incomplete_files),
             "discrepancies": discrepancies,
         }
+        if manifest_incomplete_files:
+            res_empty["incomplete_rule_files"] = manifest_incomplete_files
         if marketplace_notes:
             res_empty["marketplace_plugin_notes"] = marketplace_notes
         return res_empty
@@ -1924,7 +2241,7 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
     total_rule_bytes = 0
     always_on_rule_bytes = 0
     conditional_rule_bytes = 0
-    incomplete_rule_files = []
+    incomplete_rule_files = list(manifest_incomplete_files)
 
     for rf, is_standalone, from_mp in rule_entries:
         rule_sink = marketplace_notes if from_mp else discrepancies
@@ -1932,7 +2249,12 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
             raw_text = rf.read_text(encoding="utf-8", errors="ignore")
             has_fm, fm_scalars, fm_tools = _extract_frontmatter_info(raw_text)
             if is_standalone and has_fm:
-                fm_keys = {k for k in fm_scalars if not k.startswith("__")}
+                declared = fm_scalars.get("__declared_keys__")
+                fm_keys = (
+                    set(declared)
+                    if isinstance(declared, list)
+                    else {k for k in fm_scalars if not k.startswith("__")}
+                )
                 if fm_tools or not fm_keys.issubset(STANDALONE_ALLOWED_FM_KEYS):
                     rule_sink.append(
                         {
@@ -1962,6 +2284,8 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                     ).strip()
                     if fm_scalars.get("__globs_is_list__") == "true":
                         invalid_reason = "declares 'globs' as a YAML array instead of a comma-separated string"
+                    elif fm_scalars.get("__globs_non_string__") == "true":
+                        invalid_reason = "declares a non-string YAML value for 'globs' instead of a comma-separated string"
                     elif not glob_str:
                         invalid_reason = "uses 'trigger: glob' without a comma-separated 'globs' string"
                 if invalid_reason is not None:
