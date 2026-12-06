@@ -1380,6 +1380,137 @@ class TestProbeEnvironment(unittest.TestCase):
             # Only conv-b (not overridden in ws_a) should credit rev-plug
             self.assertEqual(usage["plugins"]["rev-plug"]["agent"], 1)
 
+    def test_coderabbit_round2_regressions(self):
+        """Regression tests for round-2 CodeRabbit findings: empty block scalar, numeric globs, declared agent name, skill excludes, inherited rel paths, and child workspace overrides."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tmp_home = tmp_path / "home"
+            cfg_dir = tmp_home / ".gemini" / "config"
+            (cfg_dir / "rules").mkdir(parents=True)
+            (cfg_dir / "GEMINI.md").write_text("# Core\n", encoding="utf-8")
+
+            # 1. Empty block-scalar description: |- AND numeric globs: 123 must be rejected; quoted globs: "123" must pass
+            (cfg_dir / "rules" / "empty_block.md").write_text(
+                "---\ntrigger: model_decision\ndescription: |-\n\n---\nBody.\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "rules" / "num_glob.md").write_text(
+                "---\ntrigger: glob\nglobs: 123\n---\nBody.\n", encoding="utf-8"
+            )
+            (cfg_dir / "rules" / "quoted_num_glob.md").write_text(
+                '---\ntrigger: glob\nglobs: "123"\n---\nBody.\n', encoding="utf-8"
+            )
+
+            with mock.patch.object(Path, "home", return_value=tmp_home):
+                res = probe_environment.probe_global_configuration_discrepancies({})
+            invalid_mod = {
+                Path(d["file"]).name
+                for d in res["discrepancies"]
+                if d.get("type") == "invalid_modular_rule_frontmatter"
+            }
+            self.assertIn("empty_block.md", invalid_mod)
+            self.assertIn("num_glob.md", invalid_mod)
+            self.assertNotIn("quoted_num_glob.md", invalid_mod)
+
+            # 2. Declared frontmatter name: patch-reviewer in agents/reviewer.md must index under patch-reviewer and credit plugin qa
+            qa_plug = cfg_dir / "plugins" / "qa"
+            (qa_plug / "agents").mkdir(parents=True)
+            (qa_plug / "plugin.json").write_text('{"name": "qa"}', encoding="utf-8")
+            (qa_plug / "agents" / "reviewer.md").write_text(
+                "---\nname: patch-reviewer\ndescription: Reviews patches\n---\n",
+                encoding="utf-8",
+            )
+
+            # 3. Child workspace /repo/tools override + top-level skills.json exclude on .agents/skills/draft
+            repo_root = tmp_path / "repo"
+            (repo_root / ".git").mkdir(parents=True)
+            child_ws = repo_root / "tools"
+            (child_ws / ".agents" / "agents").mkdir(parents=True)
+            (child_ws / ".agents" / "agents" / "local_rev.md").write_text(
+                "---\nname: patch-reviewer\ndescription: Child override\n---\n",
+                encoding="utf-8",
+            )
+            (child_ws / ".agents" / "skills" / "draft").mkdir(parents=True)
+            (child_ws / ".agents" / "skills" / "draft" / "SKILL.md").write_text(
+                "---\nname: draft\ndescription: d\n---\n", encoding="utf-8"
+            )
+            (child_ws / ".agents" / "skills" / "keep").mkdir(parents=True)
+            (child_ws / ".agents" / "skills" / "keep" / "SKILL.md").write_text(
+                "---\nname: keep\ndescription: k\n---\n", encoding="utf-8"
+            )
+            # Inherited skill manifest with nested relative path database/migrate-schema
+            shared_sk = tmp_path / "shared_sk"
+            (shared_sk / "database" / "migrate-schema").mkdir(parents=True)
+            (shared_sk / "database" / "migrate-schema" / "SKILL.md").write_text(
+                "---\nname: migrate-schema\ndescription: m\n---\n", encoding="utf-8"
+            )
+            child_manifest = tmp_path / "child_skills.json"
+            child_manifest.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": str(shared_sk),
+                                "include_only": ["database/migrate-schema"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (child_ws / ".agents" / "skills.json").write_text(
+                json.dumps(
+                    {
+                        "exclude": ["draft"],
+                        "inherits": [
+                            {
+                                "path": str(child_manifest),
+                                "include_only": ["database/migrate-schema"],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            other_ws = tmp_path / "other_ws"
+            (other_ws / ".git").mkdir(parents=True)
+            (other_ws / ".agents").mkdir(parents=True)
+            # Malformed plugins.json must set inventory_incomplete=True
+            (other_ws / ".agents" / "plugins.json").write_text(
+                "{broken", encoding="utf-8"
+            )
+
+            inst = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir, workspace_dirs=[child_ws, other_ws]
+            )
+            self.assertTrue(inst["inventory_incomplete"])
+            self.assertIn("patch-reviewer", inst["agents"])
+            self.assertEqual(inst["agent_to_plugin"].get("patch-reviewer"), "qa")
+            self.assertNotIn("draft", inst["skills"])
+            self.assertIn("keep", inst["skills"])
+            self.assertIn("migrate-schema", inst["skills"])
+
+            # Child session with repo_path=repo_root and workspace_path=child_ws must NOT credit qa plugin
+            convs = [
+                {
+                    "id": "conv-child",
+                    "repo_path": str(repo_root),
+                    "workspace_path": str(child_ws),
+                    "customization_events": [("agents", "patch-reviewer", "agent")],
+                },
+                {
+                    "id": "conv-other",
+                    "repo_path": str(other_ws),
+                    "workspace_path": str(other_ws),
+                    "customization_events": [("agents", "patch-reviewer", "agent")],
+                },
+            ]
+            usage = audit_trajectories.aggregate_customization_usage(convs, inst)
+            self.assertTrue(usage.get("inventory_incomplete"))
+            self.assertEqual(usage["agents"]["patch-reviewer"]["total"], 2)
+            self.assertEqual(usage["plugins"]["qa"]["agent"], 1)
+
     def test_dec_2026_probe_broken_symlinks_isolated(self):
         """Broken customization symlinks (including dangling skills/<name>/SKILL.md) are detected cleanly with permission-aware skip on Windows."""
         with tempfile.TemporaryDirectory() as tmp:

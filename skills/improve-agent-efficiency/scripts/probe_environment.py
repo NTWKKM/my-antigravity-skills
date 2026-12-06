@@ -220,6 +220,17 @@ def _extract_frontmatter_info(text):
     tools_list = []
     active_list_key = None
     block_scalar_indent = None
+    block_scalar_key = None
+    block_scalar_lines = []
+
+    def _flush_block_scalar():
+        nonlocal block_scalar_indent, block_scalar_key, block_scalar_lines
+        if block_scalar_key is not None:
+            scalars[block_scalar_key] = " ".join(block_scalar_lines).strip()
+        block_scalar_indent = None
+        block_scalar_key = None
+        block_scalar_lines = []
+
     for line in raw_fm.splitlines():
         stripped = line.strip()
         if block_scalar_indent is not None:
@@ -227,8 +238,9 @@ def _extract_frontmatter_info(text):
                 continue
             indent = len(line) - len(line.lstrip(" "))
             if indent > block_scalar_indent:
+                block_scalar_lines.append(stripped)
                 continue
-            block_scalar_indent = None
+            _flush_block_scalar()
         if not stripped or stripped.startswith("#"):
             continue
         if active_list_key is not None:
@@ -249,7 +261,9 @@ def _extract_frontmatter_info(text):
                 declared_keys.add(key)
             if raw_val and raw_val[0] in (">", "|") and len(raw_val) <= 3:
                 block_scalar_indent = len(line) - len(line.lstrip(" "))
-                scalars[key] = raw_val
+                block_scalar_key = key
+                block_scalar_lines = []
+                scalars[key] = ""
                 continue
             if key == "tools":
                 if raw_val.startswith("[") and raw_val.endswith("]"):
@@ -269,14 +283,28 @@ def _extract_frontmatter_info(text):
                     scalars[key] = ""
                     active_list_key = key
             else:
+                is_quoted = (
+                    len(raw_val) >= 2
+                    and raw_val[0] in ('"', "'")
+                    and raw_val[-1] == raw_val[0]
+                )
+                is_yaml_num = (
+                    not is_quoted
+                    and re.fullmatch(
+                        r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", raw_val
+                    )
+                    is not None
+                )
                 if key in ("globs", "glob") and (
                     raw_val.lower() in ("null", "~", "true", "false")
                     or (raw_val.startswith("{") and raw_val.endswith("}"))
+                    or is_yaml_num
                 ):
                     scalars["__globs_non_string__"] = "true"
                     scalars[key] = ""
                 else:
                     scalars[key] = _strip_unquoted_yaml_comment(v.strip())
+    _flush_block_scalar()
     if declared_keys:
         scalars["__declared_keys__"] = sorted(declared_keys)
     return True, scalars, tools_list
@@ -635,6 +663,7 @@ def _collect_json_manifest_dirs(
             "budget_exceeded": False,
             "reported_budget_exceeded": False,
             "cache": {},
+            "rel_labels": {},
         }
     if _depth > 8:
         _state["hit_depth_limit"] = True
@@ -821,9 +850,18 @@ def _collect_json_manifest_dirs(
             exact_match=exact_match,
         ):
             cname = child_dir.name
-            if inc_only and not _match_filter(cname, inc_only):
+            try:
+                child_res = str(child_dir.resolve())
+            except OSError:
+                child_res = str(child_dir)
+            child_labels = (cname,) + tuple(
+                _state.setdefault("rel_labels", {}).get(child_res, ())
+            )
+            if inc_only and not any(
+                _match_filter(lbl, inc_only) for lbl in child_labels
+            ):
                 continue
-            if exc_list and _match_filter(cname, exc_list):
+            if exc_list and any(_match_filter(lbl, exc_list) for lbl in child_labels):
                 continue
             _add_discovered(child_dir)
 
@@ -944,6 +982,7 @@ def _collect_json_manifest_dirs(
                 ):
                     continue
                 rc = str(cand_resolved)
+                _state.setdefault("rel_labels", {}).setdefault(rc, set()).add(rel_norm)
                 ent_key = (cname, rc)
                 if ent_key not in seen_ent:
                     seen_ent.add(ent_key)
@@ -1462,8 +1501,8 @@ def _audit_custom_agent_files(agent_files, discrepancies, seen=None):
                 {
                     "type": "agent_builtin_tool_conflict",
                     "file": str(af),
-                    "finding": f"Custom agent '{agent_label}' explicitly declares built-in tool(s) {conflicts}, which can cause Antigravity 2.0 'multiple tools resolved with name' executor failures.",
-                    "remediation": f"Remove {conflicts} from '{af.name}' frontmatter tools list and use built-in capability flags instead.",
+                    "finding": f"Custom agent '{agent_label}' explicitly declares built-in tool(s) {conflicts}, which can cause 'multiple tools resolved with name' executor failures on builds where Cortex capability flags already inject them (note: build-plugins.md/subagents.md also document 'tools' as a read-only allowlist).",
+                    "remediation": f"Verify on your target Antigravity build whether '{af.name}' fails with a duplicate-tool error; if so, remove {conflicts} from its frontmatter tools list and rely on built-in capability flags instead.",
                 }
             )
         legacy = sorted({t for t in tools_list if t in AGENT_LEGACY_TOOLS})
@@ -1833,12 +1872,10 @@ def _collect_md_manifest_entries(
                 except OSError:
                     cands = []
             for cf in cands:
-                label = (
-                    cf.parent.name
-                    if (allow_agent_subdirs and cf.name.lower() == "agent.md")
-                    else cf.name
-                )
-                labels = (label,)
+                if allow_agent_subdirs and cf.name.lower() == "agent.md":
+                    labels = (cf.parent.name, f"{cf.parent.name}/{cf.name}")
+                else:
+                    labels = (cf.name,)
                 if inc_only and not _matches_md_labels(labels, flat_inc):
                     continue
                 if exc_list and _matches_md_labels(labels, exc_list):
@@ -2333,16 +2370,16 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
             )
         for rel_sdir in ["skills"] + extra_sdirs:
             cand_sroot = pdir / rel_sdir
-            try:
-                cand_sroot.resolve().relative_to(pdir.resolve())
-            except (OSError, ValueError, RuntimeError):
-                continue
             if cand_sroot.is_symlink() and not cand_sroot.exists():
                 _check_broken_symlinks(
                     [cand_sroot],
                     [],
                     marketplace_notes if from_mp else discrepancies,
                 )
+                continue
+            try:
+                cand_sroot.resolve().relative_to(pdir.resolve())
+            except (OSError, ValueError, RuntimeError):
                 continue
             if cand_sroot.exists() and cand_sroot.is_dir():
                 plugin_skill_candidates = []
