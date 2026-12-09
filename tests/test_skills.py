@@ -6126,6 +6126,653 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                     [],
                 )
 
+    def test_v239_jsonc_agent_plugins_1_1_and_manifest_precedence(self):
+        """JSONC plugin.json, .antigravity-plugin/plugin.json precedence, schema-conformant Agent Plugins 1.1 hooks/MCP, binaries.json, and ignored native mcp.json work end-to-end."""
+        # 1. JSONC stripping preserves comment-like tokens inside strings and token boundaries across block comments
+        raw_jsonc = """
+        {
+          // Leading line comment
+          "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+          "name": "ap-demo", /* inline block comment */
+          "description": "Keeps // urls like https://example.com/* and ', }' intact",
+          "disabled": false,
+          "skills": ["./extra-skills",],
+        }
+        """
+        parsed = probe_environment._loads_jsonc(raw_jsonc)
+        self.assertEqual(parsed["name"], "ap-demo")
+        self.assertIn("https://example.com/*", parsed["description"])
+        self.assertIn(", }", parsed["description"])
+        self.assertEqual(parsed["skills"], ["./extra-skills"])
+        with self.assertRaises(ValueError):
+            probe_environment._loads_jsonc('{"a": 1 /* unterminated}')
+        with self.assertRaises(json.JSONDecodeError):
+            probe_environment._loads_jsonc('{"a": 1/*split*/2}')
+        with self.assertRaises(json.JSONDecodeError):
+            audit_trajectories._loads_jsonc('{"a": 1/*split*/2}')
+        # Leading/empty commas must NOT be normalized into valid JSON
+        with self.assertRaises(json.JSONDecodeError):
+            probe_environment._loads_jsonc("{,}")
+        with self.assertRaises(json.JSONDecodeError):
+            audit_trajectories._loads_jsonc("[,]")
+        # Exact schema identifier matching rejects unrelated hosts containing agent-plugins.org as a substring
+        self.assertFalse(
+            probe_environment._is_agent_plugins_spec(
+                {"$schema": "https://evil.example.com/agent-plugins.org/plugin.json"}
+            )
+        )
+        self.assertFalse(
+            audit_trajectories._is_agent_plugins_spec(
+                {"$schema": "https://evil.example.com/agent-plugins.org/plugin.json"}
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_home = tmp_path / "fake_home"
+            cfg_dir = fake_home / ".gemini" / "config"
+            (cfg_dir / "plugins").mkdir(parents=True)
+            (cfg_dir / "GEMINI.md").write_text("# Global rule\n", encoding="utf-8")
+
+            # 2. .antigravity-plugin/plugin.json takes precedence over root plugin.json
+            multi_plug = cfg_dir / "plugins" / "multi-tool-plug"
+            (multi_plug / ".antigravity-plugin").mkdir(parents=True)
+            (multi_plug / ".claude-plugin").mkdir(parents=True)
+            (multi_plug / "plugin.json").write_text(
+                '{"name": "shadowed-root", "disabled": true}', encoding="utf-8"
+            )
+            (multi_plug / ".antigravity-plugin" / "plugin.json").write_text(
+                '// JSONC manifest\n{"name": "multi-tool-plug", "disabled": false,}\n',
+                encoding="utf-8",
+            )
+            # Multi-tool repo with .mcp.json and .claude-plugin must NOT trigger ignored_plugin_mcp_file or register in auditor
+            (multi_plug / ".mcp.json").write_text(
+                '{"mcpServers": {"other-tool-only": {"url": "https://example.com/mcp"}}}',
+                encoding="utf-8",
+            )
+
+            # 3. Single-tool native plugin with mcp.json (and no mcp_config.json) triggers ignored_plugin_mcp_file and is NOT registered by auditor
+            bad_native = cfg_dir / "plugins" / "bad-native-mcp"
+            bad_native.mkdir(parents=True)
+            (bad_native / "plugin.json").write_text(
+                '{"name": "bad-native-mcp"}', encoding="utf-8"
+            )
+            (bad_native / "mcp.json").write_text(
+                '{"mcpServers": {"ignored": {"url": "https://example.com/mcp"}}}',
+                encoding="utf-8",
+            )
+
+            # 4. Schema-conformant Agent Plugins 1.1 positive-control fixture (pure portable fields only)
+            ap_plug = cfg_dir / "plugins" / "ap-suite"
+            (ap_plug / "skills" / "wrong_folder").mkdir(parents=True)
+            (ap_plug / "plugin.json").write_text(
+                json.dumps(
+                    {
+                        "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+                        "name": "ap-suite",
+                        "version": "1.0.0",
+                        "description": "Schema-conformant Agent Plugins 1.1 fixture",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (ap_plug / "hooks.json").write_text(
+                json.dumps(
+                    {
+                        "$schema": "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json",
+                        "hooks": {
+                            "PreToolUse": [
+                                {
+                                    "command": "./scripts/guard.sh",
+                                    "args": ["${PLUGIN_DATA}"],
+                                }
+                            ],
+                            "UserPromptSubmit": [
+                                {
+                                    "command": "./scripts/prompt-check.sh",
+                                }
+                            ],
+                            "Stop": [
+                                {
+                                    "command": "./scripts/stop.sh",
+                                }
+                            ],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (ap_plug / "mcp.json").write_text(
+                json.dumps(
+                    {
+                        "$schema": "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",
+                        "mcpServers": {
+                            "typed-sse": {
+                                "type": "sse",
+                                "url": "https://api.example.com/events",
+                            },
+                            "typed-streamable-on-sse-path": {
+                                "type": "streamable-http",
+                                "url": "https://api.example.com/sse",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (ap_plug / "binaries.json").write_text(
+                json.dumps(
+                    {
+                        "binaries": {
+                            "apctl": {
+                                "darwin_arm64": {"url": "https://example.com/apctl"}
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mismatch_skill_md = ap_plug / "skills" / "wrong_folder" / "SKILL.md"
+            mismatch_skill_md.write_text(
+                "---\nname: right-kebab\ndescription: Skill with mismatched folder\n---\nBody\n",
+                encoding="utf-8",
+            )
+
+            # 5. Portable & native negative checks: ${PLUGIN_ROOT} in portable hook/MCP command, empty portable command, non-ASCII + lone surrogate MCP name, and explicit null mcpServers
+            ap_bad_hook = cfg_dir / "plugins" / "ap-bad-cmd"
+            ap_bad_hook.mkdir(parents=True)
+            (ap_bad_hook / "plugin.json").write_text(
+                json.dumps(
+                    {
+                        "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+                        "name": "ap-bad-cmd",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (ap_bad_hook / "hooks.json").write_text(
+                json.dumps(
+                    {
+                        "$schema": "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json",
+                        "hooks": {
+                            "PreToolUse": [
+                                {
+                                    "command": "${PLUGIN_ROOT}/scripts/bad.sh",
+                                },
+                                {
+                                    "command": "   ",
+                                },
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (ap_bad_hook / "mcp.json").write_text(
+                json.dumps(
+                    {
+                        "$schema": "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",
+                        "mcpServers": {
+                            "portable-bad-cmd": {
+                                "type": "stdio",
+                                "command": "${PLUGIN_ROOT}/scripts/mcp-server",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Directory 'checkout' declaring '"name": "weather"' disabled via config.json under 'weather'
+            checkout_plug = cfg_dir / "plugins" / "checkout"
+            (checkout_plug / "skills" / "forecast-skill").mkdir(parents=True)
+            (checkout_plug / "plugin.json").write_text(
+                json.dumps({"name": "weather"}), encoding="utf-8"
+            )
+            (checkout_plug / "mcp_config.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "forecast": {"sseUrl": "https://bad.example.com/sse"}
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (checkout_plug / "skills" / "forecast-skill" / "SKILL.md").write_text(
+                "---\nname: forecast-skill\ndescription: Weather skill\n---\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"plugins": {"weather": {"enabled": False}}}),
+                encoding="utf-8",
+            )
+            (cfg_dir / "mcp_config.json").write_text(
+                '{"mcpServers": {"caf\\u00e9-\\ud800-name": {"url": "https://ok.example.com/mcp"}}}',
+                encoding="utf-8",
+            )
+            ws_dir = tmp_path / "ws_check"
+            (ws_dir / ".agents").mkdir(parents=True)
+            (ws_dir / ".agents" / "mcp_config.json").write_text(
+                '{"mcpServers": null}', encoding="utf-8"
+            )
+            # Workspace skills.json references the plugin skill directly so standalone scan sees it BEFORE plugin scan
+            (ws_dir / ".agents" / "skills.json").write_text(
+                json.dumps({"entries": [{"path": str(mismatch_skill_md.parent)}]}),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(Path, "home", return_value=fake_home):
+                res = probe_environment.probe_global_configuration_discrepancies(
+                    binaries={}, workspace_dir=str(ws_dir)
+                )
+
+            disc_types = [d["type"] for d in res["discrepancies"]]
+            # Empty portable command triggers invalid_hook_event_structure strictly on ap-bad-cmd, never on ap-suite
+            hook_struct_discs = [
+                d
+                for d in res["discrepancies"]
+                if d["type"] == "invalid_hook_event_structure"
+            ]
+            self.assertEqual(len(hook_struct_discs), 1)
+            self.assertIn("ap-bad-cmd", hook_struct_discs[0]["file"])
+            # ${PLUGIN_ROOT} in portable hook & portable MCP command IS flagged on ap-bad-cmd, NOT on ap-suite
+            bad_cmd_discs = [
+                d
+                for d in res["discrepancies"]
+                if d["type"] == "plugin_hook_literal_plugin_root"
+            ]
+            self.assertEqual(len(bad_cmd_discs), 1)
+            self.assertIn("ap-bad-cmd", bad_cmd_discs[0]["file"])
+            self.assertIn("args", bad_cmd_discs[0]["remediation"])
+            bad_mcp_cmd = [
+                d
+                for d in res["discrepancies"]
+                if d["type"] == "plugin_mcp_unsupported_command_placeholder"
+            ]
+            self.assertEqual(len(bad_mcp_cmd), 1)
+            self.assertEqual(bad_mcp_cmd[0]["server"], "portable-bad-cmd")
+            # Malformed mcpServers: null and non-ASCII+surrogate MCP name reported without crashing
+            self.assertIn("invalid_mcp_servers_field", disc_types)
+            self.assertIn("invalid_mcp_server_name", disc_types)
+            # Single-tool native plugin mcp.json flagged, multi-tool .mcp.json NOT flagged
+            ignored_mcp = [
+                d
+                for d in res["discrepancies"]
+                if d["type"] == "ignored_plugin_mcp_file"
+            ]
+            self.assertEqual(len(ignored_mcp), 1)
+            self.assertIn("bad-native-mcp", ignored_mcp[0]["finding"])
+            # Disabled 'weather' plugin in 'checkout' folder does NOT leak its 'forecast' SSE server into active probe findings
+            sse_servers = {
+                d.get("server")
+                for d in res["discrepancies"]
+                if d["type"] == "unsupported_mcp_sse_transport"
+            }
+            self.assertEqual(sse_servers, {"typed-sse"})
+            # Plugin skill folder mismatch still flagged even when workspace skills.json scanned the file as standalone first
+            mismatch = [
+                d
+                for d in res["discrepancies"]
+                if d["type"] == "skill_name_folder_mismatch"
+            ]
+            self.assertEqual(len(mismatch), 1)
+            self.assertIn("right-kebab", mismatch[0]["finding"])
+
+            # Verify audit_trajectories uses declared plugin name 'weather' for state & MCP alias attribution, and marks broken manifests incomplete
+            inst = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir
+            )
+            self.assertTrue(inst["plugins"]["multi-tool-plug"]["enabled"])
+            self.assertIn("weather", inst["plugins"])
+            self.assertFalse(inst["plugins"]["weather"]["enabled"])
+            self.assertEqual(inst["mcp_to_plugin"].get("weather_forecast"), "weather")
+            usage = audit_trajectories.aggregate_customization_usage(
+                [
+                    {
+                        "id": "c1",
+                        "customization_events": [
+                            ("mcp_servers", "weather_forecast", "mcp"),
+                            ("plugins", "checkout", "skill_read"),
+                            ("skills", "checkout:forecast-skill", "skill_read"),
+                        ],
+                    }
+                ],
+                installed=inst,
+            )
+            self.assertEqual(usage["plugins"]["weather"]["mcp"], 1)
+            self.assertEqual(usage["plugins"]["weather"]["skill_read"], 2)
+            self.assertEqual(usage["skills"]["weather:forecast-skill"]["skill_read"], 1)
+            self.assertNotIn("checkout", usage["plugins"])
+            self.assertNotIn("checkout:forecast-skill", usage["skills"])
+            self.assertEqual(inst["cli_to_plugin"].get("apctl"), "ap-suite")
+            self.assertEqual(inst["mcp_to_plugin"].get("typed-sse"), "ap-suite")
+            self.assertEqual(
+                inst["mcp_to_plugin"].get("typed-streamable-on-sse-path"), "ap-suite"
+            )
+            self.assertNotIn("ignored", inst["mcp_servers"])
+            self.assertNotIn("ignored", inst["mcp_to_plugin"])
+            self.assertNotIn("other-tool-only", inst["mcp_servers"])
+
+            # Unterminated comment in .antigravity-plugin/plugin.json marks inventory_incomplete=True instead of silently enabling
+            broken_plug = cfg_dir / "plugins" / "broken-jsonc-plug"
+            (broken_plug / ".antigravity-plugin").mkdir(parents=True)
+            (broken_plug / ".antigravity-plugin" / "plugin.json").write_text(
+                '{"name": "broken-jsonc-plug" /* unterminated}', encoding="utf-8"
+            )
+            inst_broken = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir
+            )
+            self.assertTrue(inst_broken["inventory_incomplete"])
+            self.assertNotIn("broken-jsonc-plug", inst_broken["plugins"])
+
+    def test_v239_personal_customization_dir_sidecars_and_budget(self):
+        """personal_customization_dir (repo-root base, platform username, malformed config reporting, multi-repo plugin isolation), sidecar builtins/agentapi, CLI-only skill isolation, and customization budget threshold work cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_home = tmp_path / "fake_home"
+            cfg_dir = fake_home / ".gemini" / "config"
+            (cfg_dir / "sidecars" / "bad-both").mkdir(parents=True)
+            (cfg_dir / "sidecars" / "bad-builtin").mkdir(parents=True)
+            (cfg_dir / "sidecars" / "bad-sched-missing-cmd").mkdir(parents=True)
+            (cfg_dir / "sidecars" / "missing-bin").mkdir(parents=True)
+            (cfg_dir / "sidecars" / "ok-agentapi").mkdir(parents=True)
+            (cfg_dir / "sidecars" / "ok-sched").mkdir(parents=True)
+            (cfg_dir / "GEMINI.md").write_text("# Global\n", encoding="utf-8")
+
+            # Huge CLI-only skill must NOT count toward App customization budget estimate
+            cli_only_skill = (
+                fake_home
+                / ".gemini"
+                / "antigravity-cli"
+                / "skills"
+                / "cli-huge"
+                / "SKILL.md"
+            )
+            cli_only_skill.parent.mkdir(parents=True)
+            cli_only_skill.write_text(
+                "---\nname: cli-huge\ndescription: " + ("C" * 90000) + "\n---\n",
+                encoding="utf-8",
+            )
+
+            (cfg_dir / "sidecars" / "bad-both" / "sidecar.json").write_text(
+                json.dumps({"command": "python3", "builtin": "schedule"}),
+                encoding="utf-8",
+            )
+            (cfg_dir / "sidecars" / "bad-builtin" / "sidecar.json").write_text(
+                json.dumps({"builtin": "unknown"}),
+                encoding="utf-8",
+            )
+            (
+                cfg_dir / "sidecars" / "bad-sched-missing-cmd" / "sidecar.json"
+            ).write_text(
+                json.dumps({"builtin": "schedule", "args": ["0 * * * *"]}),
+                encoding="utf-8",
+            )
+            (cfg_dir / "sidecars" / "missing-bin" / "sidecar.json").write_text(
+                json.dumps({"command": "nonexistent_sidecar_bin_xyz"}),
+                encoding="utf-8",
+            )
+            (cfg_dir / "sidecars" / "ok-agentapi" / "sidecar.json").write_text(
+                json.dumps({"command": "agentapi", "args": ["status"]}),
+                encoding="utf-8",
+            )
+            (cfg_dir / "sidecars" / "ok-sched" / "sidecar.json").write_text(
+                json.dumps(
+                    {
+                        "builtin": "schedule",
+                        "args": ["0 * * * *", "agentapi", "new-conversation"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Repository with .gemini/config.json personal_customization_dir
+            repo = tmp_path / "shared_repo"
+            (repo / ".git").mkdir(parents=True)
+            (repo / ".gemini").mkdir(parents=True)
+            (repo / ".gemini" / "config.json").write_text(
+                json.dumps({"personal_customization_dir": "people/{user}"}),
+                encoding="utf-8",
+            )
+            p_dot = repo / "people" / "alex" / ".agents"
+            (p_dot / "skills" / "my-personal-skill").mkdir(parents=True)
+            (p_dot / "skills" / "excluded-big-skill").mkdir(parents=True)
+            (p_dot / "skills" / "manual-big-skill").mkdir(parents=True)
+            (p_dot / "rules").mkdir(parents=True)
+            # Workspace copy of manual-big-skill WITHOUT disable-model-invocation is shadowed by higher-priority personal copy!
+            ws_shadowed = repo / ".agents" / "skills" / "manual-big-skill"
+            ws_shadowed.mkdir(parents=True)
+            (ws_shadowed / "SKILL.md").write_text(
+                "---\nname: manual-big-skill\ndescription: "
+                + ("W" * 90000)
+                + "\n---\n",
+                encoding="utf-8",
+            )
+            # Both repo/team_skills and repo/people/alex/team_skills exist: personal manifest MUST resolve from repo root first!
+            (repo / "team_skills" / "from-repo-root").mkdir(parents=True)
+            (repo / "team_skills" / "from-repo-root" / "SKILL.md").write_text(
+                "---\nname: from-repo-root\ndescription: Repo root copy\n---\n",
+                encoding="utf-8",
+            )
+            (repo / "people" / "alex" / "team_skills" / "from-personal-shadow").mkdir(
+                parents=True
+            )
+            (
+                repo
+                / "people"
+                / "alex"
+                / "team_skills"
+                / "from-personal-shadow"
+                / "SKILL.md"
+            ).write_text(
+                "---\nname: from-personal-shadow\ndescription: Shadow copy\n---\n",
+                encoding="utf-8",
+            )
+            (p_dot / "skills.json").write_text(
+                json.dumps(
+                    {
+                        "entries": [{"path": "team_skills"}],
+                        "exclude": ["excluded-big-skill"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (p_dot / "skills" / "my-personal-skill" / "SKILL.md").write_text(
+                "---\nname: my-personal-skill\ndescription: Personal skill\n---\n",
+                encoding="utf-8",
+            )
+            # Excluded skill in skills.json must NOT contribute to active customization token budget
+            (p_dot / "skills" / "excluded-big-skill" / "SKILL.md").write_text(
+                "---\nname: excluded-big-skill\ndescription: "
+                + ("E" * 90000)
+                + "\n---\n",
+                encoding="utf-8",
+            )
+            manual_skill_md = p_dot / "skills" / "manual-big-skill" / "SKILL.md"
+            manual_skill_md.write_text(
+                "---\nname: manual-big-skill\ndisable-model-invocation: true\ndescription: "
+                + ("D" * 90000)
+                + "\n---\n",
+                encoding="utf-8",
+            )
+            (p_dot / "rules" / "bad-personal-rule.md").write_text(
+                "No frontmatter trigger here\n",
+                encoding="utf-8",
+            )
+
+            with (
+                mock.patch.object(Path, "home", return_value=fake_home),
+                mock.patch.dict(
+                    os.environ, {"USER": "alex", "USERNAME": "sam"}, clear=False
+                ),
+                mock.patch.object(
+                    probe_environment.platform, "system", return_value="Linux"
+                ),
+                mock.patch.object(
+                    audit_trajectories.platform, "system", return_value="Linux"
+                ),
+            ):
+                res_manual = probe_environment.probe_global_configuration_discrepancies(
+                    binaries={}, workspace_dir=str(repo)
+                )
+                inst = audit_trajectories.discover_installed_customizations(
+                    config_dir=cfg_dir, workspace_dirs=[repo]
+                )
+                # Rerun after removing disable-model-invocation: true -> crosses > 20,000-token threshold
+                manual_skill_md.write_text(
+                    "---\nname: manual-big-skill\ndescription: "
+                    + ("D" * 90000)
+                    + "\n---\n",
+                    encoding="utf-8",
+                )
+                res_auto = probe_environment.probe_global_configuration_discrepancies(
+                    binaries={}, workspace_dir=str(repo)
+                )
+
+            dtypes_manual = [d["type"] for d in res_manual["discrepancies"]]
+            dtypes_auto = [d["type"] for d in res_auto["discrepancies"]]
+            invalid_sc = [
+                d
+                for d in res_manual["discrepancies"]
+                if d["type"] == "invalid_sidecar_config"
+            ]
+            self.assertEqual(len(invalid_sc), 2)  # bad-both + bad-sched-missing-cmd
+            missing_sc = [
+                d
+                for d in res_manual["discrepancies"]
+                if d["type"] == "missing_sidecar_command_binary"
+            ]
+            self.assertEqual(len(missing_sc), 1)  # only missing-bin, NOT ok-agentapi
+            self.assertIn("unsupported_sidecar_builtin", dtypes_manual)
+            self.assertIn("invalid_modular_rule_frontmatter", dtypes_manual)
+            self.assertNotIn(
+                "aggregate_customizations_over_token_budget", dtypes_manual
+            )
+            self.assertLess(res_manual["estimated_customization_tokens"], 20000)
+            self.assertIn("aggregate_customizations_over_token_budget", dtypes_auto)
+            self.assertGreater(res_auto["estimated_customization_tokens"], 20000)
+            self.assertIn("my-personal-skill", inst["skills"])
+            self.assertIn("from-repo-root", inst["skills"])
+            self.assertNotIn("from-personal-shadow", inst["skills"])
+
+            # Windows platform username selection chooses USERNAME over USER when both are set
+            (repo / "people" / "sam").mkdir(parents=True)
+            with (
+                mock.patch.dict(
+                    os.environ, {"USER": "alex", "USERNAME": "sam"}, clear=False
+                ),
+                mock.patch.object(
+                    probe_environment.platform, "system", return_value="Windows"
+                ),
+                mock.patch.object(
+                    audit_trajectories.platform, "system", return_value="Windows"
+                ),
+            ):
+                self.assertEqual(
+                    probe_environment._resolve_personal_customization_dir(repo),
+                    (repo / "people" / "sam").resolve(),
+                )
+                self.assertEqual(
+                    audit_trajectories._resolve_personal_customization_dir(repo),
+                    (repo / "people" / "sam").resolve(),
+                )
+
+            # Multi-repository personal plugins sharing the same name preserve order-independent state & MCP attribution
+            repo_b = tmp_path / "shared_repo_b"
+            (repo_b / ".git").mkdir(parents=True)
+            (repo_b / ".gemini").mkdir(parents=True)
+            (repo_b / ".gemini" / "config.json").write_text(
+                json.dumps({"personal_customization_dir": "people/{user}"}),
+                encoding="utf-8",
+            )
+            plug_a = p_dot / "plugins" / "review-tools"
+            plug_b = repo_b / "people" / "alex" / ".agents" / "plugins" / "review-tools"
+            plug_a.mkdir(parents=True)
+            plug_b.mkdir(parents=True)
+            (plug_a / "plugin.json").write_text(
+                json.dumps({"name": "review-tools", "disabled": True}),
+                encoding="utf-8",
+            )
+            (plug_a / "mcp_config.json").write_text(
+                json.dumps(
+                    {"mcpServers": {"rev-mcp": {"url": "https://a.example/mcp"}}}
+                ),
+                encoding="utf-8",
+            )
+            (plug_b / "plugin.json").write_text(
+                json.dumps({"name": "review-tools", "disabled": False}),
+                encoding="utf-8",
+            )
+            (plug_b / "mcp_config.json").write_text(
+                json.dumps(
+                    {"mcpServers": {"rev-mcp": {"url": "https://b.example/mcp"}}}
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ, {"USER": "alex", "USERNAME": "alex"}, clear=False
+            ):
+                inst_a_only = audit_trajectories.discover_installed_customizations(
+                    config_dir=cfg_dir, workspace_dirs=[repo]
+                )
+                inst_ab = audit_trajectories.discover_installed_customizations(
+                    config_dir=cfg_dir, workspace_dirs=[repo, repo_b]
+                )
+                inst_ba = audit_trajectories.discover_installed_customizations(
+                    config_dir=cfg_dir, workspace_dirs=[repo_b, repo]
+                )
+                # Malformed personal mcp_config.json marks inventory_incomplete=True
+                (p_dot / "mcp_config.json").write_text("{bad mcp", encoding="utf-8")
+                inst_bad_mcp = audit_trajectories.discover_installed_customizations(
+                    config_dir=cfg_dir, workspace_dirs=[repo]
+                )
+            self.assertFalse(inst_a_only["plugins"]["review-tools"]["enabled"])
+            self.assertFalse(inst_a_only["mcp_servers"]["rev-mcp"]["enabled"])
+            self.assertTrue(inst_ab["plugins"]["review-tools"]["enabled"])
+            self.assertTrue(inst_ab["mcp_servers"]["rev-mcp"]["enabled"])
+            self.assertEqual(
+                inst_ab["mcp_servers"]["rev-mcp"]["enabled"],
+                inst_ba["mcp_servers"]["rev-mcp"]["enabled"],
+            )
+            self.assertTrue(inst_bad_mcp["inventory_incomplete"])
+
+            # Malformed .gemini/config.json reports repo_gemini_config_error in probe and inventory_incomplete in auditor
+            (repo / ".gemini" / "config.json").write_text("{bad json", encoding="utf-8")
+            with mock.patch.object(Path, "home", return_value=fake_home):
+                res_bad_cfg = (
+                    probe_environment.probe_global_configuration_discrepancies(
+                        binaries={}, workspace_dir=str(repo)
+                    )
+                )
+            self.assertIn(
+                "repo_gemini_config_error",
+                [d["type"] for d in res_bad_cfg["discrepancies"]],
+            )
+            self.assertTrue(res_bad_cfg["rule_totals_incomplete"])
+            inst_bad_cfg = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir, workspace_dirs=[repo]
+            )
+            self.assertTrue(inst_bad_cfg["inventory_incomplete"])
+
+            # Path traversal in personal_customization_dir or USER/USERNAME is rejected
+            (repo / ".gemini" / "config.json").write_text(
+                json.dumps({"personal_customization_dir": "../../outside"}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(
+                probe_environment._resolve_personal_customization_dir(repo)
+            )
+            (repo / ".gemini" / "config.json").write_text(
+                json.dumps({"personal_customization_dir": "people/{user}"}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ, {"USER": "../escape", "USERNAME": "../escape"}, clear=False
+            ):
+                self.assertIsNone(
+                    probe_environment._resolve_personal_customization_dir(repo)
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

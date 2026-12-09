@@ -1,3 +1,15 @@
 {
-  "name": "my-antigravity-skills"
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "my-antigravity-skills",
+  "displayName": "Agent Efficiency & Repo Safety",
+  "version": "1.2.0",
+  "description": "Audits Antigravity 2.0, IDE, and CLI trajectories, customization budgets, hooks, and MCP configs, and enforces public repository safety gates.",
+  "license": "MIT",
+  "keywords": [
+    "diagnostics",
+    "efficiency",
+    "token-budget",
+    "customizations",
+    "repo-safety"
+  ]
 }
