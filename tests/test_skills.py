@@ -1565,16 +1565,18 @@ class TestProbeEnvironment(unittest.TestCase):
             )
             flat_alias = tmp_path / "flat_alias"
             flat_alias.mkdir(parents=True)
+            alias_target = shared_sk / "database" / "migrate-schema"
+            alias_link = flat_alias / "migrate-schema"
             try:
-                (flat_alias / "migrate-schema").symlink_to(
-                    shared_sk / "database" / "migrate-schema"
-                )
+                alias_link.symlink_to(alias_target, target_is_directory=True)
             except OSError:
-                (flat_alias / "migrate-schema").mkdir(parents=True)
-                (flat_alias / "migrate-schema" / "SKILL.md").write_text(
-                    "---\nname: migrate-schema\ndescription: m\n---\n",
-                    encoding="utf-8",
-                )
+                if os.name == "nt":
+                    import _winapi
+
+                    _winapi.CreateJunction(str(alias_target), str(alias_link))
+                else:
+                    raise
+            self.assertEqual(alias_link.resolve(), alias_target.resolve())
             sib_b = tmp_path / "sib_b.json"
             sib_b.write_text(
                 json.dumps({"entries": [{"path": str(flat_alias)}]}),
@@ -7095,6 +7097,270 @@ class TestAuditHardeningAndParity(unittest.TestCase):
                     [d.resolve() for d in only_anchored],
                     [(pool / "team" / "exp-skill").resolve()],
                 )
+
+    def test_coderabbit_v243_review_regressions(self):
+        """Regression tests for v2.43 CodeRabbit review findings across probe_environment, audit_trajectories, and check_repo_safety."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1) Inherited folder filters (/agents/reviewer) on agents/reviewer/agent.md in probe_environment
+            ag_pool = tmp_path / "custom_root" / "agents"
+            (ag_pool / "reviewer").mkdir(parents=True)
+            (ag_pool / "auditor").mkdir(parents=True)
+            rev_md = ag_pool / "reviewer" / "agent.md"
+            aud_md = ag_pool / "auditor" / "agent.md"
+            rev_md.write_text(
+                "---\nname: reviewer\ndescription: Reviewer\n---\n", encoding="utf-8"
+            )
+            aud_md.write_text(
+                "---\nname: auditor\ndescription: Auditor\n---\n", encoding="utf-8"
+            )
+            child_ag_m = tmp_path / "child_agents.json"
+            child_ag_m.write_text(
+                json.dumps({"entries": [{"path": str(ag_pool)}]}), encoding="utf-8"
+            )
+            inc_ag_m = tmp_path / "inc_agents.json"
+            inc_ag_m.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {
+                                "path": str(child_ag_m),
+                                "include_only": ["/agents/reviewer"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            exc_ag_m = tmp_path / "exc_agents.json"
+            exc_ag_m.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {
+                                "path": str(child_ag_m),
+                                "exclude": ["/agents/reviewer"],
+                            }
+                        ],
+                        "exclude": ["/agents/auditor"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            inc_files, _ = probe_environment._collect_md_manifest_files(
+                inc_ag_m, fallback_root=tmp_path, allow_agent_subdirs=True
+            )
+            self.assertEqual([f.resolve() for f in inc_files], [rev_md.resolve()])
+            exc_files, _ = probe_environment._collect_md_manifest_files(
+                exc_ag_m, fallback_root=tmp_path, allow_agent_subdirs=True
+            )
+            self.assertEqual(exc_files, [])
+
+            # Direct agent directory import in child manifest still supports inherited /agents/reviewer/agent.md file-path filter
+            direct_child_ag_m = tmp_path / "direct_child_agents.json"
+            direct_child_ag_m.write_text(
+                json.dumps({"entries": [{"path": str(ag_pool / "reviewer")}]}),
+                encoding="utf-8",
+            )
+            file_inc_ag_m = tmp_path / "file_inc_agents.json"
+            file_inc_ag_m.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {
+                                "path": str(direct_child_ag_m),
+                                "include_only": ["/agents/reviewer/agent.md"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            file_exc_ag_m = tmp_path / "file_exc_agents.json"
+            file_exc_ag_m.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {
+                                "path": str(direct_child_ag_m),
+                                "exclude": ["/agents/reviewer/agent.md"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            file_inc_files, _ = probe_environment._collect_md_manifest_files(
+                file_inc_ag_m, fallback_root=tmp_path, allow_agent_subdirs=True
+            )
+            self.assertEqual([f.resolve() for f in file_inc_files], [rev_md.resolve()])
+            file_exc_files, _ = probe_environment._collect_md_manifest_files(
+                file_exc_ag_m, fallback_root=tmp_path, allow_agent_subdirs=True
+            )
+            self.assertEqual(file_exc_files, [])
+
+            # 2) Relative include_only before version-aware package shortcut + unfiltered package discovery + multi-skill folder with 'stable' skill
+            ext_fmt = tmp_path / "external" / "formatter"
+            (ext_fmt / "stable").mkdir(parents=True)
+            (ext_fmt / "stable" / "SKILL.md").write_text(
+                "---\nname: formatter\ndescription: Stable formatter\n---\n",
+                encoding="utf-8",
+            )
+            rel_inc_m = tmp_path / "rel_inc_skills.json"
+            rel_inc_m.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {"path": str(ext_fmt), "include_only": ["stable"]},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            unfiltered_pkg_m = tmp_path / "unfiltered_pkg_skills.json"
+            unfiltered_pkg_m.write_text(
+                json.dumps({"entries": [{"path": str(ext_fmt)}]}),
+                encoding="utf-8",
+            )
+            multi_sk = tmp_path / "multi_skills"
+            (multi_sk / "stable").mkdir(parents=True)
+            (multi_sk / "linter").mkdir(parents=True)
+            (multi_sk / "stable" / "SKILL.md").write_text(
+                "---\nname: stable\ndescription: Literal stable skill\n---\n",
+                encoding="utf-8",
+            )
+            (multi_sk / "linter" / "SKILL.md").write_text(
+                "---\nname: linter\ndescription: Linter skill\n---\n",
+                encoding="utf-8",
+            )
+            multi_m = tmp_path / "multi_skills.json"
+            multi_m.write_text(
+                json.dumps({"entries": [{"path": str(multi_sk)}]}),
+                encoding="utf-8",
+            )
+            for mod in (probe_environment, audit_trajectories):
+                rel_dirs = mod._collect_json_manifest_dirs(
+                    rel_inc_m,
+                    fallback_root=tmp_path,
+                    marker_relpaths=("SKILL.md",),
+                    exact_match=True,
+                )
+                self.assertEqual(
+                    [d.resolve() for d in rel_dirs],
+                    [(ext_fmt / "stable").resolve()],
+                )
+                pkg_dirs = mod._collect_json_manifest_dirs(
+                    unfiltered_pkg_m,
+                    fallback_root=tmp_path,
+                    marker_relpaths=("SKILL.md",),
+                    exact_match=True,
+                )
+                self.assertEqual(
+                    [d.resolve() for d in pkg_dirs],
+                    [ext_fmt.resolve()],
+                )
+                multi_dirs = mod._collect_json_manifest_dirs(
+                    multi_m,
+                    fallback_root=tmp_path,
+                    marker_relpaths=("SKILL.md",),
+                    exact_match=True,
+                )
+                self.assertEqual(
+                    [d.resolve() for d in multi_dirs],
+                    [(multi_sk / "linter").resolve(), (multi_sk / "stable").resolve()],
+                )
+
+            # 3) check_repo_safety: JSONC .antigravity-plugin/plugin.json (including multi-line block comment after trailing comma), strict JSON .agents/skills.json, SemVer leading-zero rejection, per-version missing SKILL.md, and PermissionError resilience
+            repo_a = tmp_path / "repo_a"
+            (repo_a / ".antigravity-plugin").mkdir(parents=True)
+            (repo_a / ".antigravity-plugin" / "plugin.json").write_text(
+                '// Native JSONC manifest\n{"name": "native-jsonc-plug",/* first\nsecond\nthird */}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                probe_environment._loads_jsonc(
+                    '{"name": "demo",/* first\nsecond\nthird */}'
+                ),
+                {"name": "demo"},
+            )
+            self.assertEqual(
+                audit_trajectories._loads_jsonc(
+                    '{"name": "demo",/* first\nsecond\nthird */}'
+                ),
+                {"name": "demo"},
+            )
+            (repo_a / "skills" / "good-pkg" / "stable").mkdir(parents=True)
+            (repo_a / "skills" / "good-pkg" / "stable" / "SKILL.md").write_text(
+                "---\nname: good-pkg\ndescription: Valid stable channel\n---\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_repo_safety.check_manifest_integrity(repo_a), [])
+
+            # .agents/skills.json remains strict JSON (matching discovery collectors and docs/json_configs.md)
+            (repo_a / ".agents").mkdir(parents=True)
+            (repo_a / ".agents" / "skills.json").write_text(
+                '// comment not allowed in skills.json\n{"entries": []}\n',
+                encoding="utf-8",
+            )
+            skills_jsonc_viols = check_repo_safety.check_manifest_integrity(repo_a)
+            self.assertTrue(
+                any(
+                    ".agents/skills.json: Parse failed" in v for v in skills_jsonc_viols
+                )
+            )
+            (repo_a / ".agents" / "skills.json").unlink()
+
+            # Malformed JSONC is still rejected
+            (repo_a / ".antigravity-plugin" / "plugin.json").write_text(
+                '{"name": "bad-jsonc",,}\n', encoding="utf-8"
+            )
+            bad_jsonc_viols = check_repo_safety.check_manifest_integrity(repo_a)
+            self.assertTrue(
+                any(
+                    ".antigravity-plugin/plugin.json: Parse failed" in v
+                    for v in bad_jsonc_viols
+                )
+            )
+            (repo_a / ".antigravity-plugin" / "plugin.json").write_text(
+                '// Restored JSONC\n{"name": "native-jsonc-plug",}\n',
+                encoding="utf-8",
+            )
+
+            # Leading-zero version directory (01.2.3) is rejected, matching discovery
+            (repo_a / "skills" / "lead-zero" / "01.2.3").mkdir(parents=True)
+            (repo_a / "skills" / "lead-zero" / "01.2.3" / "SKILL.md").write_text(
+                "---\nname: lead-zero\ndescription: Bad semver\n---\n",
+                encoding="utf-8",
+            )
+            # Recognized version directory missing SKILL.md alongside valid stable/SKILL.md is flagged
+            (repo_a / "skills" / "good-pkg" / "1.0.0").mkdir(parents=True)
+            ver_viols = check_repo_safety.check_manifest_integrity(repo_a)
+            self.assertIn(
+                "skills/lead-zero/SKILL.md: Missing required SKILL.md file",
+                ver_viols,
+            )
+            self.assertIn(
+                "skills/good-pkg/1.0.0/SKILL.md: Missing required SKILL.md file",
+                ver_viols,
+            )
+
+            # PermissionError on skill package iterdir appends a violation instead of escaping
+            locked_pkg = repo_a / "skills" / "locked-pkg"
+            locked_pkg.mkdir(parents=True)
+            orig_iterdir = Path.iterdir
+
+            def _guarded_iterdir(p_self):
+                if p_self == locked_pkg:
+                    raise PermissionError("Permission denied")
+                return orig_iterdir(p_self)
+
+            with mock.patch.object(Path, "iterdir", _guarded_iterdir):
+                perm_viols = check_repo_safety.check_manifest_integrity(repo_a)
+            self.assertTrue(
+                any("skills/locked-pkg:" in v for v in perm_viols),
+                perm_viols,
+            )
 
 
 if __name__ == "__main__":

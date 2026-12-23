@@ -418,7 +418,10 @@ def _strip_jsonc(raw_text):
             if end == -1:
                 raise ValueError("Unterminated block comment in JSONC")
             newlines = raw_text[i + 2 : end].count("\n")
-            out.append("\n" * newlines if newlines else " ")
+            if newlines:
+                out.extend(["\n"] * newlines)
+            else:
+                out.append(" ")
             i = end + 2
             continue
         if ch in ("}", "]"):
@@ -1189,15 +1192,35 @@ def _resolve_manifest_path(
     return Path(fallback_root) / p_obj
 
 
+def _is_versioned_skill_package_dir(target_dir):
+    if target_dir is None or not target_dir.is_dir():
+        return False
+    if (target_dir / "SKILL.md").is_file():
+        return False
+    if _resolve_skill_md_in_dir(target_dir) is None:
+        return False
+    try:
+        sub_entries = sorted(target_dir.iterdir())
+    except OSError:
+        return False
+    for child in sub_entries:
+        if not child.is_dir():
+            continue
+        if child.name == "stable" or _semver_sort_key(child.name) is not None:
+            continue
+        if (child / "SKILL.md").is_file() or _resolve_skill_md_in_dir(
+            child
+        ) is not None:
+            return False
+    return True
+
+
 def _has_customization_marker(target_dir, marker_relpaths):
     if not marker_relpaths:
         return False
     if any((target_dir / rel).is_file() for rel in marker_relpaths):
         return True
-    if (
-        "SKILL.md" in marker_relpaths
-        and _resolve_skill_md_in_dir(target_dir) is not None
-    ):
+    if "SKILL.md" in marker_relpaths and _is_versioned_skill_package_dir(target_dir):
         return True
     return False
 
@@ -1433,7 +1456,42 @@ def _collect_json_manifest_dirs(
         if ent_dir is None or not ent_dir.exists() or not ent_dir.is_dir():
             _state["incomplete"] = True
             continue
-        if _has_customization_marker(ent_dir, marker_relpaths):
+        has_direct_marker = bool(
+            marker_relpaths
+            and any((ent_dir / rel).is_file() for rel in marker_relpaths)
+        )
+        has_pkg_marker = has_direct_marker or _has_customization_marker(
+            ent_dir, marker_relpaths
+        )
+        rel_inc_matches_child = False
+        if has_pkg_marker and not has_direct_marker and valid_inc_only:
+            for raw_inc in valid_inc_only:
+                if not isinstance(raw_inc, str):
+                    continue
+                if "/" in raw_inc or "\\" in raw_inc:
+                    rel_norm = raw_inc.replace("\\", "/").strip("/")
+                    if rel_norm:
+                        cand_c = ent_dir / rel_norm
+                        if cand_c.is_dir() and _has_customization_marker(
+                            cand_c, marker_relpaths
+                        ):
+                            rel_inc_matches_child = True
+                            break
+                else:
+                    try:
+                        for cdir in ent_dir.iterdir():
+                            if (
+                                cdir.is_dir()
+                                and _match_filter(cdir.name, (raw_inc,))
+                                and _has_customization_marker(cdir, marker_relpaths)
+                            ):
+                                rel_inc_matches_child = True
+                                break
+                    except OSError:
+                        pass
+                    if rel_inc_matches_child:
+                        break
+        if has_direct_marker or (has_pkg_marker and not rel_inc_matches_child):
             ename = ent_dir.name
             if had_inc_only and not (
                 valid_inc_only and _match_filter(ename, valid_inc_only)
@@ -1467,6 +1525,12 @@ def _collect_json_manifest_dirs(
                 sub_entries = []
             for child_dir in sub_entries:
                 if not child_dir.is_dir():
+                    continue
+                if (
+                    has_pkg_marker
+                    and marker_relpaths
+                    and not _has_customization_marker(child_dir, marker_relpaths)
+                ):
                     continue
                 cname = child_dir.name
                 if had_inc_only and not _match_filter(cname, flat_inc):

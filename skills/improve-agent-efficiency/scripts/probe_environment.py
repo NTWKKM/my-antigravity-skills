@@ -240,7 +240,10 @@ def _strip_jsonc(raw_text):
             if end == -1:
                 raise ValueError("Unterminated block comment in JSONC")
             newlines = raw_text[i + 2 : end].count("\n")
-            out.append("\n" * newlines if newlines else " ")
+            if newlines:
+                out.extend(["\n"] * newlines)
+            else:
+                out.append(" ")
             i = end + 2
             continue
         if ch in ("}", "]"):
@@ -1012,15 +1015,35 @@ def _resolve_manifest_path(
     return Path(fallback_root) / p_obj
 
 
+def _is_versioned_skill_package_dir(target_dir):
+    if target_dir is None or not target_dir.is_dir():
+        return False
+    if (target_dir / "SKILL.md").is_file():
+        return False
+    if _resolve_skill_md_in_dir(target_dir) is None:
+        return False
+    try:
+        sub_entries = sorted(target_dir.iterdir())
+    except OSError:
+        return False
+    for child in sub_entries:
+        if not child.is_dir():
+            continue
+        if child.name == "stable" or _semver_sort_key(child.name) is not None:
+            continue
+        if (child / "SKILL.md").is_file() or _resolve_skill_md_in_dir(
+            child
+        ) is not None:
+            return False
+    return True
+
+
 def _has_customization_marker(target_dir, marker_relpaths):
     if not marker_relpaths:
         return False
     if any((target_dir / rel).is_file() for rel in marker_relpaths):
         return True
-    if (
-        "SKILL.md" in marker_relpaths
-        and _resolve_skill_md_in_dir(target_dir) is not None
-    ):
+    if "SKILL.md" in marker_relpaths and _is_versioned_skill_package_dir(target_dir):
         return True
     return False
 
@@ -1348,7 +1371,42 @@ def _collect_json_manifest_dirs(
         ent_dir = _normalize_manifest_entry_dir(ent_raw, marker_relpaths)
         if ent_dir is None or not ent_dir.exists() or not ent_dir.is_dir():
             continue
-        if _has_customization_marker(ent_dir, marker_relpaths):
+        has_direct_marker = bool(
+            marker_relpaths
+            and any((ent_dir / rel).is_file() for rel in marker_relpaths)
+        )
+        has_pkg_marker = has_direct_marker or _has_customization_marker(
+            ent_dir, marker_relpaths
+        )
+        rel_inc_matches_child = False
+        if has_pkg_marker and not has_direct_marker and valid_inc_only:
+            for raw_inc in valid_inc_only:
+                if not isinstance(raw_inc, str):
+                    continue
+                if "/" in raw_inc or "\\" in raw_inc:
+                    rel_norm = raw_inc.replace("\\", "/").strip("/")
+                    if rel_norm:
+                        cand_c = ent_dir / rel_norm
+                        if cand_c.is_dir() and _has_customization_marker(
+                            cand_c, marker_relpaths
+                        ):
+                            rel_inc_matches_child = True
+                            break
+                else:
+                    try:
+                        for cdir in ent_dir.iterdir():
+                            if (
+                                cdir.is_dir()
+                                and _match_filter(cdir.name, (raw_inc,))
+                                and _has_customization_marker(cdir, marker_relpaths)
+                            ):
+                                rel_inc_matches_child = True
+                                break
+                    except OSError:
+                        pass
+                    if rel_inc_matches_child:
+                        break
+        if has_direct_marker or (has_pkg_marker and not rel_inc_matches_child):
             ename = ent_dir.name
             if had_inc_only and not (
                 valid_inc_only and _match_filter(ename, valid_inc_only)
@@ -1382,6 +1440,12 @@ def _collect_json_manifest_dirs(
                 sub_entries = []
             for child_dir in sub_entries:
                 if not child_dir.is_dir():
+                    continue
+                if (
+                    has_pkg_marker
+                    and marker_relpaths
+                    and not _has_customization_marker(child_dir, marker_relpaths)
+                ):
                     continue
                 cname = child_dir.name
                 if had_inc_only and not _match_filter(cname, flat_inc):
@@ -2326,7 +2390,11 @@ def _matches_md_item(rel_or_name, patterns):
 
 def _matches_md_labels(labels, patterns, fpath=None):
     all_cands = list(labels or ())
-    if fpath is not None:
+    if isinstance(fpath, (tuple, list)):
+        for fp in fpath:
+            if fp is not None:
+                all_cands.append(fp.as_posix())
+    elif fpath is not None:
         all_cands.append(fpath.as_posix())
     return any(_matches_md_item(lbl, patterns) for lbl in all_cands if lbl)
 
@@ -2548,17 +2616,19 @@ def _collect_md_manifest_entries(
             max_visits=max_visits,
         )
         for cf, child_labels in child_entries:
-            base_label = (
-                cf.parent.name
-                if (allow_agent_subdirs and cf.name.lower() == "agent.md")
-                else cf.name
-            )
+            is_agent_subdir_md = allow_agent_subdirs and cf.name.lower() == "agent.md"
+            base_label = cf.parent.name if is_agent_subdir_md else cf.name
+            f_target = (cf.parent, cf) if is_agent_subdir_md else cf
             all_labels = tuple(dict.fromkeys((base_label,) + tuple(child_labels)))
-            if inc_only and not _matches_md_labels(all_labels, inc_only, fpath=cf):
+            if inc_only and not _matches_md_labels(
+                all_labels, inc_only, fpath=f_target
+            ):
                 continue
-            if exc_list and _matches_md_labels(all_labels, exc_list, fpath=cf):
+            if exc_list and _matches_md_labels(all_labels, exc_list, fpath=f_target):
                 continue
-            if top_exclude and _matches_md_labels(all_labels, top_exclude, fpath=cf):
+            if top_exclude and _matches_md_labels(
+                all_labels, top_exclude, fpath=f_target
+            ):
                 continue
             _add_file(cf, all_labels)
 
@@ -2657,18 +2727,19 @@ def _collect_md_manifest_entries(
             continue
         if allow_agent_subdirs and (ent_path / "agent.md").is_file():
             af = ent_path / "agent.md"
-            labels = (ent_path.name,)
+            labels = (ent_path.name, f"{ent_path.name}/{af.name}")
+            f_pair = (ent_path, af)
             if (
                 (
                     not had_inc_only
                     or (valid_inc_only and _matches_md_labels(labels, valid_inc_only))
                 )
                 and not (
-                    exc_list and _matches_md_labels(labels, exc_list, fpath=ent_path)
+                    exc_list and _matches_md_labels(labels, exc_list, fpath=f_pair)
                 )
                 and not (
                     top_exclude
-                    and _matches_md_labels(labels, top_exclude, fpath=ent_path)
+                    and _matches_md_labels(labels, top_exclude, fpath=f_pair)
                 )
             ):
                 _add_file(af, labels)
@@ -2689,7 +2760,7 @@ def _collect_md_manifest_entries(
             for cf in cands:
                 if allow_agent_subdirs and cf.name.lower() == "agent.md":
                     labels = (cf.parent.name, f"{cf.parent.name}/{cf.name}")
-                    f_target = cf.parent
+                    f_target = (cf.parent, cf)
                 else:
                     labels = (cf.name,)
                     f_target = cf
@@ -2736,7 +2807,7 @@ def _collect_md_manifest_entries(
                     else cand.name
                 )
                 f_target = (
-                    cand.parent
+                    (cand.parent, cand)
                     if (allow_agent_subdirs and cand.name.lower() == "agent.md")
                     else cand
                 )

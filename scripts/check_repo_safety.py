@@ -485,6 +485,76 @@ def parse_yaml_frontmatter(fm_text: str) -> dict:
     return result
 
 
+def _strip_jsonc(raw_text: str) -> str:
+    """Strip JSONC // line comments, /* */ block comments, and trailing commas outside string literals."""
+    out: List[str] = []
+    non_str_commas: Set[int] = set()
+    in_str = False
+    i = 0
+    n = len(raw_text)
+    while i < n:
+        ch = raw_text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(raw_text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw_text[i + 1] == "/":
+            i += 2
+            while i < n and raw_text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw_text[i + 1] == "*":
+            end = raw_text.find("*/", i + 2)
+            if end == -1:
+                raise ValueError("Unterminated block comment in JSONC")
+            newlines = raw_text[i + 2 : end].count("\n")
+            if newlines:
+                out.extend(["\n"] * newlines)
+            else:
+                out.append(" ")
+            i = end + 2
+            continue
+        if ch in ("}", "]"):
+            j = len(out) - 1
+            while j >= 0 and out[j] in (" ", "\t", "\r", "\n"):
+                j -= 1
+            if j in non_str_commas:
+                out[j] = " "
+                non_str_commas.discard(j)
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            k = len(out) - 1
+            while k >= 0 and out[k] in (" ", "\t", "\r", "\n"):
+                k -= 1
+            prev_sig = out[k] if k >= 0 else ""
+            if prev_sig not in ("", "{", "[", ",", ":"):
+                non_str_commas.add(len(out))
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def loads_jsonc(raw_text: str):
+    """Parse strict JSON or JSONC (comments and trailing commas)."""
+    try:
+        return json.loads(raw_text)
+    except json.JSONDecodeError:
+        return json.loads(_strip_jsonc(raw_text))
+
+
 def check_manifest_integrity(repo_root: Path) -> List[str]:
     violations: List[str] = []
 
@@ -539,7 +609,7 @@ def check_manifest_integrity(repo_root: Path) -> List[str]:
         if not plugin_json_path.exists():
             continue
         try:
-            pdata = json.loads(plugin_json_path.read_text(encoding="utf-8"))
+            pdata = loads_jsonc(plugin_json_path.read_text(encoding="utf-8"))
             if not isinstance(pdata, dict):
                 violations.append(f"{rel_pjson}: Root payload must be a JSON object")
             else:
@@ -596,7 +666,7 @@ def check_manifest_integrity(repo_root: Path) -> List[str]:
 
     # 4. Validate skills/*/SKILL.md (and versioned skills/<package>/<version>/SKILL.md) YAML frontmatter
     semver_dir_re = re.compile(
-        r"^(?:stable|v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$"
+        r"^(?:stable|v?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$"
     )
     skills_dir = repo_root / "skills"
     if skills_dir.exists() and skills_dir.is_dir():
@@ -604,14 +674,23 @@ def check_manifest_integrity(repo_root: Path) -> List[str]:
             if not skill_item.is_dir() or skill_item.name.startswith("."):
                 continue
             skill_targets: List[Tuple[Path, str, str]] = []
+            saw_version_dir = False
             direct_md = skill_item / "SKILL.md"
             if direct_md.exists():
                 skill_targets.append(
                     (direct_md, f"skills/{skill_item.name}/SKILL.md", skill_item.name)
                 )
             else:
-                for ver_dir in sorted(skill_item.iterdir()):
+                try:
+                    sub_items = sorted(skill_item.iterdir())
+                except OSError as osex:
+                    violations.append(
+                        f"skills/{skill_item.name}: Failed to list skill package directory ({osex})"
+                    )
+                    continue
+                for ver_dir in sub_items:
                     if ver_dir.is_dir() and semver_dir_re.match(ver_dir.name):
+                        saw_version_dir = True
                         ver_md = ver_dir / "SKILL.md"
                         if ver_md.exists():
                             skill_targets.append(
@@ -621,10 +700,15 @@ def check_manifest_integrity(repo_root: Path) -> List[str]:
                                     skill_item.name,
                                 )
                             )
+                        else:
+                            violations.append(
+                                f"skills/{skill_item.name}/{ver_dir.name}/SKILL.md: Missing required SKILL.md file"
+                            )
             if not skill_targets:
-                violations.append(
-                    f"skills/{skill_item.name}/SKILL.md: Missing required SKILL.md file"
-                )
+                if not saw_version_dir:
+                    violations.append(
+                        f"skills/{skill_item.name}/SKILL.md: Missing required SKILL.md file"
+                    )
                 continue
             for skill_md, rel_md, expected_name in skill_targets:
                 try:
