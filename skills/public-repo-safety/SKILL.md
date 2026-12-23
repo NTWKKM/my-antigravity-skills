@@ -10,7 +10,7 @@ Use this skill when onboarding, auditing, or configuring a public repository (in
 ## When to Run This Skill
 - Creating or open-sourcing a new public repository.
 - Auditing an existing repository prior to release or contribution.
-- Validating Antigravity customization manifests (`plugin.json`, `.agents/skills.json`, and `skills/*/SKILL.md` frontmatter).
+- Validating Antigravity customization manifests (`plugin.json`, `.antigravity-plugin/plugin.json`, `.agents/skills.json` including `~/` home-relative entries while rejecting unexpanded `~user/...` paths, and `skills/*/SKILL.md` or versioned `skills/<package>/<version>/SKILL.md` frontmatter).
 - Scaffolding local developer hooks (`.git/hooks/pre-commit`, `.pre-commit-config.yaml`) and GitHub Actions CI gates (`.github/workflows/ci.yml`).
 
 See [`references/detection_rules.md`](references/detection_rules.md) for the full threat model, regex signatures, and inline suppression markers (`# nosec`, `# allow-path`).

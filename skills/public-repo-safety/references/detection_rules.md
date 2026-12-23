@@ -19,9 +19,9 @@ The `check_repo_safety.py` scanner validates tracked files against three risk ca
 * Flags tracked binary extensions: `.dll`, `.exe`, `.pdb`, `.so`, `.dylib`, `.pyc`, `.pyo`, `.pyd`, `.class`, `.zip`, `.tar.gz`, `.tgz`, `.7z`, `.bin`.
 
 ## 4. Antigravity & Plugin Manifest Integrity
-* **`plugin.json`:** Verifies valid JSON object structure and non-empty `name` field when present.
-* **`.agents/skills.json`:** Verifies valid JSON object structure and confirms all workspace-relative `entries[].path` targets exist on disk.
-* **`skills/*/SKILL.md`:** Verifies that every skill directory contains a `SKILL.md` with valid YAML frontmatter (`---`), a `name` matching the directory name, and a non-empty `description`.
+* **`plugin.json` / `.antigravity-plugin/plugin.json`:** Verifies valid JSON object structure and non-empty `name` field when present.
+* **`.agents/skills.json`:** Verifies valid JSON object structure, allows `~` / `~/` home-relative paths while flagging unsupported `~user/...` paths, and confirms all workspace-relative `entries[].path` targets exist on disk.
+* **`skills/*/SKILL.md` & `skills/<package>/<version>/SKILL.md`:** Verifies that every direct or versioned (`stable` / SemVer) skill directory contains a `SKILL.md` with valid YAML frontmatter (`---`), a `name` matching the logical skill/package directory name, and a non-empty `description`.
 * **`manifest.json`:** Validates legacy plugin paths and `metadata.toml` alignment when present.
 
 ## Inline Exclusions

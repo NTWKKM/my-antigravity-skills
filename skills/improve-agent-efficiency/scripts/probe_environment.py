@@ -838,21 +838,161 @@ def _matches_any_pattern(name, patterns):
     return False
 
 
+_SEMVER_SKILL_DIR_RE = re.compile(
+    r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$"
+)
+
+
+def _semver_sort_key(ver_str):
+    """Return SemVer comparison key (release > pre-release) or None if not a valid SemVer directory name."""
+    m = _SEMVER_SKILL_DIR_RE.match(ver_str or "")
+    if not m:
+        return None
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    prerelease = m.group(4)
+    if not prerelease:
+        return (major, minor, patch, 1, ())
+    pre_parts = []
+    for tok in prerelease.split("."):
+        if tok.isdigit():
+            pre_parts.append((0, int(tok), ""))
+        else:
+            pre_parts.append((1, 0, tok))
+    return (major, minor, patch, 0, tuple(pre_parts))
+
+
+def _resolve_skill_md_in_dir(pkg_dir):
+    """Resolve SKILL.md inside a skill folder, supporting direct SKILL.md and versioned <pkg>/<stable|semver>/SKILL.md."""
+    if pkg_dir is None or not pkg_dir.exists() or not pkg_dir.is_dir():
+        return None
+    direct_md = pkg_dir / "SKILL.md"
+    if direct_md.is_file():
+        return direct_md
+    stable_md = pkg_dir / "stable" / "SKILL.md"
+    if (pkg_dir / "stable").is_dir() and stable_md.is_file():
+        return stable_md
+    best_key = None
+    best_md = None
+    try:
+        sub_entries = sorted(pkg_dir.iterdir())
+    except OSError:
+        return None
+    for vdir in sub_entries:
+        if not vdir.is_dir():
+            continue
+        skey = _semver_sort_key(vdir.name)
+        if skey is None:
+            continue
+        vmd = vdir / "SKILL.md"
+        if vmd.is_file() and (best_key is None or skey >= best_key):
+            best_key = skey
+            best_md = vmd
+    return best_md
+
+
+def _iter_skills_in_root(skills_root):
+    """Yield (logical_skill_name, skill_pkg_dir, skill_md_path) across direct and versioned skill directories."""
+    if skills_root is None or not skills_root.exists() or not skills_root.is_dir():
+        return
+    try:
+        children = sorted(skills_root.iterdir())
+    except OSError:
+        return
+    for pkg_dir in children:
+        if not pkg_dir.is_dir():
+            continue
+        resolved_md = _resolve_skill_md_in_dir(pkg_dir)
+        if resolved_md is not None:
+            yield (pkg_dir.name, pkg_dir, resolved_md)
+
+
+def _infer_manifest_home_dir(manifest_file, home_dir=None):
+    if home_dir is not None:
+        return Path(home_dir)
+    if manifest_file is not None:
+        for anc in [manifest_file.parent] + list(manifest_file.parents):
+            if anc.name == "config" and anc.parent.name == ".gemini":
+                return anc.parent.parent
+    return Path.home()
+
+
+def _is_ignored_entry_include_pattern(pat):
+    if not isinstance(pat, str):
+        return True
+    norm = pat.replace("\\", "/")
+    if not norm or norm.startswith("/"):
+        return True
+    return ".." in [seg for seg in norm.split("/") if seg]
+
+
+def _match_manifest_dir_filter(dpath, labels, patterns, exact_match=False):
+    """Match a customization directory against manifest include_only/exclude patterns (supporting /segment anchor and raw suffix)."""
+    lbl_tuple = tuple(labels or ((dpath.name,) if dpath is not None else ()))
+    if not exact_match:
+        return any(_matches_any_pattern(lbl, patterns) for lbl in lbl_tuple)
+    plain_names = set()
+    path_cands = []
+    if dpath is not None:
+        plain_names.add(dpath.name)
+        dp_posix = dpath.as_posix().rstrip("/")
+        if dp_posix:
+            path_cands.append(dp_posix)
+    for lbl in lbl_tuple:
+        if not isinstance(lbl, str):
+            continue
+        clean_lbl = lbl.replace("\\", "/").strip("/")
+        if not clean_lbl:
+            continue
+        path_cands.append(clean_lbl)
+        if "/" not in clean_lbl:
+            plain_names.add(clean_lbl)
+    for pat in patterns or ():
+        if not isinstance(pat, str):
+            continue
+        p_raw = pat.replace("\\", "/").rstrip("/")
+        if not p_raw:
+            continue
+        if "/" not in p_raw:
+            if p_raw in plain_names:
+                return True
+        elif p_raw.startswith("/"):
+            for pc in path_cands:
+                anchored = pc if pc.startswith("/") else f"/{pc}"
+                if anchored.endswith(p_raw):
+                    return True
+        else:
+            for pc in path_cands:
+                if pc.endswith(p_raw):
+                    return True
+    return False
+
+
 def _resolve_manifest_path(
-    raw_path, manifest_file, fallback_root=None, discrepancies=None, base_root=None
+    raw_path,
+    manifest_file,
+    fallback_root=None,
+    discrepancies=None,
+    base_root=None,
+    home_dir=None,
 ):
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None
     p_str = raw_path.strip()
-    if p_str == "~" or p_str.startswith("~/") or p_str.startswith("~\\"):
+    if p_str == "~":
+        return _infer_manifest_home_dir(manifest_file, home_dir)
+    if p_str.startswith("~/") or p_str.startswith("~\\"):
+        rel_tail = p_str[2:].replace("\\", "/").lstrip("/")
+        h_dir = _infer_manifest_home_dir(manifest_file, home_dir)
+        return (h_dir / rel_tail) if rel_tail else h_dir
+    if p_str.startswith("~"):
         if discrepancies is not None:
             discrepancies.append(
                 {
                     "type": "manifest_tilde_path_unsupported",
                     "file": str(manifest_file),
                     "path": p_str,
-                    "finding": f"{manifest_file.name} uses tilde path '{p_str}', which Antigravity discovery manifests do not expand.",
-                    "remediation": f"Replace '{p_str}' in {manifest_file.name} with an absolute path (or a path relative to the manifest root).",
+                    "finding": f"{manifest_file.name} uses '~user' tilde path '{p_str}', which Antigravity discovery manifests do not expand (only '~' and '~/' expand to home).",
+                    "remediation": f"Replace '{p_str}' in {manifest_file.name} with '~/...' or an absolute path.",
                 }
             )
         return None
@@ -875,7 +1015,14 @@ def _resolve_manifest_path(
 def _has_customization_marker(target_dir, marker_relpaths):
     if not marker_relpaths:
         return False
-    return any((target_dir / rel).is_file() for rel in marker_relpaths)
+    if any((target_dir / rel).is_file() for rel in marker_relpaths):
+        return True
+    if (
+        "SKILL.md" in marker_relpaths
+        and _resolve_skill_md_in_dir(target_dir) is not None
+    ):
+        return True
+    return False
 
 
 def _normalize_manifest_entry_dir(ent_path, marker_relpaths):
@@ -1129,14 +1276,16 @@ def _collect_json_manifest_dirs(
             exact_match=exact_match,
             _return_records=True,
         ):
-            if inc_only and not any(
-                _match_filter(lbl, inc_only) for lbl in child_labels
+            if inc_only and not _match_manifest_dir_filter(
+                child_dir, child_labels, inc_only, exact_match=exact_match
             ):
                 continue
-            if exc_list and any(_match_filter(lbl, exc_list) for lbl in child_labels):
+            if exc_list and _match_manifest_dir_filter(
+                child_dir, child_labels, exc_list, exact_match=exact_match
+            ):
                 continue
-            if top_exclude and any(
-                _match_filter(lbl, top_exclude) for lbl in child_labels
+            if top_exclude and _match_manifest_dir_filter(
+                child_dir, child_labels, top_exclude, exact_match=exact_match
             ):
                 continue
             _add_discovered(child_dir, child_labels)
@@ -1169,6 +1318,26 @@ def _collect_json_manifest_dirs(
         )
         if not inc_valid or not exc_valid:
             continue
+        had_inc_only = bool(inc_only)
+        valid_inc_only = []
+        for raw_pat in inc_only or ():
+            if _is_ignored_entry_include_pattern(raw_pat):
+                if (
+                    discrepancies is not None
+                    and isinstance(raw_pat, str)
+                    and raw_pat.strip()
+                ):
+                    discrepancies.append(
+                        {
+                            "type": "ignored_manifest_include_pattern",
+                            "file": str(manifest_file),
+                            "pattern": raw_pat,
+                            "finding": f"{manifest_file.name} entries[].include_only pattern '{raw_pat}' starts with '/' or contains '..', which Antigravity ignores.",
+                            "remediation": f"Use a relative subpath under 'path' without leading '/' or '..' in {manifest_file.name}.",
+                        }
+                    )
+                continue
+            valid_inc_only.append(raw_pat)
         ent_raw = _resolve_manifest_path(
             ent.get("path"),
             manifest_file,
@@ -1181,28 +1350,32 @@ def _collect_json_manifest_dirs(
             continue
         if _has_customization_marker(ent_dir, marker_relpaths):
             ename = ent_dir.name
-            if inc_only and not _match_filter(ename, inc_only):
+            if had_inc_only and not (
+                valid_inc_only and _match_filter(ename, valid_inc_only)
+            ):
                 continue
-            if exc_list and _match_filter(ename, exc_list):
+            if exc_list and _match_manifest_dir_filter(
+                ent_dir, (ename,), exc_list, exact_match=exact_match
+            ):
                 continue
-            if top_exclude and _match_filter(ename, top_exclude):
+            if top_exclude and _match_manifest_dir_filter(
+                ent_dir, (ename,), top_exclude, exact_match=exact_match
+            ):
                 continue
             discovered.append((ent_dir, (ename,)))
             continue
 
         seen_ent = set()
         nested_inc = [
-            p
-            for p in (inc_only or ())
-            if isinstance(p, str) and ("/" in p or "\\" in p)
+            p for p in valid_inc_only if isinstance(p, str) and ("/" in p or "\\" in p)
         ]
         flat_inc = [
             p
-            for p in (inc_only or ())
+            for p in valid_inc_only
             if isinstance(p, str) and "/" not in p and "\\" not in p
         ]
 
-        if not inc_only or flat_inc:
+        if not had_inc_only or flat_inc:
             try:
                 sub_entries = sorted(ent_dir.iterdir())
             except OSError:
@@ -1211,11 +1384,15 @@ def _collect_json_manifest_dirs(
                 if not child_dir.is_dir():
                     continue
                 cname = child_dir.name
-                if inc_only and not _match_filter(cname, flat_inc):
+                if had_inc_only and not _match_filter(cname, flat_inc):
                     continue
-                if exc_list and _match_filter(cname, exc_list):
+                if exc_list and _match_manifest_dir_filter(
+                    child_dir, (cname,), exc_list, exact_match=exact_match
+                ):
                     continue
-                if top_exclude and _match_filter(cname, top_exclude):
+                if top_exclude and _match_manifest_dir_filter(
+                    child_dir, (cname,), top_exclude, exact_match=exact_match
+                ):
                     continue
                 try:
                     rc = str(child_dir.resolve())
@@ -1248,13 +1425,12 @@ def _collect_json_manifest_dirs(
                 ):
                     continue
                 cname = cand_dir.name
-                if exc_list and (
-                    _match_filter(rel_norm, exc_list) or _match_filter(cname, exc_list)
+                if exc_list and _match_manifest_dir_filter(
+                    cand_dir, (cname, rel_norm), exc_list, exact_match=exact_match
                 ):
                     continue
-                if top_exclude and (
-                    _match_filter(rel_norm, top_exclude)
-                    or _match_filter(cname, top_exclude)
+                if top_exclude and _match_manifest_dir_filter(
+                    cand_dir, (cname, rel_norm), top_exclude, exact_match=exact_match
                 ):
                     continue
                 rc = str(cand_resolved)
@@ -1467,7 +1643,7 @@ def _discover_plugins_and_discrepancies(
 
 
 def _resolve_workspace_chain(workspace_dir):
-    """Return ancestor directories from workspace_dir up to enclosing git root."""
+    """Return ancestor directories from workspace_dir up to enclosing git or Jujutsu (.jj) root."""
     if not workspace_dir:
         return []
     try:
@@ -1479,20 +1655,20 @@ def _resolve_workspace_chain(workspace_dir):
     if start.is_file():
         start = start.parent
 
-    git_root = None
+    repo_root = None
     for cand in [start] + list(start.parents):
-        if (cand / ".git").exists():
-            git_root = cand
+        if (cand / ".git").exists() or (cand / ".jj").exists():
+            repo_root = cand
             break
 
-    if git_root is None:
+    if repo_root is None:
         return [start]
 
     chain = []
     curr = start
     while True:
         chain.append(curr)
-        if curr == git_root or curr.parent == curr:
+        if curr == repo_root or curr.parent == curr:
             break
         curr = curr.parent
     return chain
@@ -2108,27 +2284,51 @@ def _audit_custom_agents(agent_dirs, discrepancies):
 
 
 def _matches_md_item(rel_or_name, patterns):
-    """Exact-match a Markdown rule/agent file against manifest filter patterns with or without .md (wildcards unsupported)."""
-    norm = rel_or_name.replace("\\", "/").strip("/")
-    candidates = {norm}
-    if norm.lower().endswith(".md"):
-        candidates.add(norm[:-3])
+    """Match a Markdown rule/agent file or path against manifest filter patterns with or without .md (supporting /segment anchor and raw suffix)."""
+    raw_norm = (rel_or_name or "").replace("\\", "/").rstrip("/")
+    norm = raw_norm.strip("/")
+    if not norm:
+        return False
     base = Path(norm).name
-    candidates.add(base)
+    plain_cands = {base}
     if base.lower().endswith(".md"):
-        candidates.add(base[:-3])
-    norm_patterns = set()
+        plain_cands.add(base[:-3])
+    if "/" not in norm:
+        plain_cands.add(norm)
+        if norm.lower().endswith(".md"):
+            plain_cands.add(norm[:-3])
+    path_cands = [raw_norm] if raw_norm else [norm]
+    if raw_norm.lower().endswith(".md"):
+        path_cands.append(raw_norm[:-3])
     for pat in patterns or ():
         if not isinstance(pat, str):
             continue
-        p_norm = pat.replace("\\", "/").strip("/")
-        if p_norm:
-            norm_patterns.add(p_norm)
-    return any(c in norm_patterns for c in candidates if c)
+        p_raw = pat.replace("\\", "/").rstrip("/")
+        if not p_raw:
+            continue
+        p_variants = [p_raw]
+        if p_raw.lower().endswith(".md"):
+            p_variants.append(p_raw[:-3])
+        if "/" not in p_raw:
+            if any(pv in plain_cands for pv in p_variants if pv):
+                return True
+        elif p_raw.startswith("/"):
+            for pc in path_cands:
+                anchored = pc if pc.startswith("/") else f"/{pc}"
+                if any(anchored.endswith(pv) for pv in p_variants if pv):
+                    return True
+        else:
+            for pc in path_cands:
+                if any(pc.endswith(pv) for pv in p_variants if pv):
+                    return True
+    return False
 
 
-def _matches_md_labels(labels, patterns):
-    return any(_matches_md_item(lbl, patterns) for lbl in labels if lbl)
+def _matches_md_labels(labels, patterns, fpath=None):
+    all_cands = list(labels or ())
+    if fpath is not None:
+        all_cands.append(fpath.as_posix())
+    return any(_matches_md_item(lbl, patterns) for lbl in all_cands if lbl)
 
 
 def _collect_md_manifest_entries(
@@ -2354,11 +2554,11 @@ def _collect_md_manifest_entries(
                 else cf.name
             )
             all_labels = tuple(dict.fromkeys((base_label,) + tuple(child_labels)))
-            if inc_only and not _matches_md_labels(all_labels, inc_only):
+            if inc_only and not _matches_md_labels(all_labels, inc_only, fpath=cf):
                 continue
-            if exc_list and _matches_md_labels(all_labels, exc_list):
+            if exc_list and _matches_md_labels(all_labels, exc_list, fpath=cf):
                 continue
-            if top_exclude and _matches_md_labels(all_labels, top_exclude):
+            if top_exclude and _matches_md_labels(all_labels, top_exclude, fpath=cf):
                 continue
             _add_file(cf, all_labels)
 
@@ -2370,6 +2570,26 @@ def _collect_md_manifest_entries(
         exc_list, ok2 = _validate_list(ent, "exclude", "entries[].exclude")
         if not ok1 or not ok2:
             continue
+        had_inc_only = bool(inc_only)
+        valid_inc_only = []
+        for raw_pat in inc_only:
+            if _is_ignored_entry_include_pattern(raw_pat):
+                if (
+                    discrepancies is not None
+                    and isinstance(raw_pat, str)
+                    and raw_pat.strip()
+                ):
+                    discrepancies.append(
+                        {
+                            "type": "ignored_manifest_include_pattern",
+                            "file": str(manifest_file),
+                            "pattern": raw_pat,
+                            "finding": f"{manifest_file.name} entries[].include_only pattern '{raw_pat}' starts with '/' or contains '..', which Antigravity ignores.",
+                            "remediation": f"Use a relative subpath under 'path' without leading '/' or '..' in {manifest_file.name}.",
+                        }
+                    )
+                continue
+            valid_inc_only.append(raw_pat)
         raw_ent_path = ent.get("path")
         if not isinstance(raw_ent_path, str) or not raw_ent_path.strip():
             _state["incomplete"] = True
@@ -2423,11 +2643,13 @@ def _collect_md_manifest_entries(
                         if sub_rel:
                             labels.append(sub_rel)
             labels = tuple(dict.fromkeys(labels))
-            if inc_only and not _matches_md_labels(labels, inc_only):
+            if had_inc_only and not (
+                valid_inc_only and _matches_md_labels(labels, valid_inc_only)
+            ):
                 continue
-            if exc_list and _matches_md_labels(labels, exc_list):
+            if exc_list and _matches_md_labels(labels, exc_list, fpath=ent_path):
                 continue
-            if top_exclude and _matches_md_labels(labels, top_exclude):
+            if top_exclude and _matches_md_labels(labels, top_exclude, fpath=ent_path):
                 continue
             _add_file(ent_path, labels)
             continue
@@ -2437,16 +2659,24 @@ def _collect_md_manifest_entries(
             af = ent_path / "agent.md"
             labels = (ent_path.name,)
             if (
-                (not inc_only or _matches_md_labels(labels, inc_only))
-                and not (exc_list and _matches_md_labels(labels, exc_list))
-                and not (top_exclude and _matches_md_labels(labels, top_exclude))
+                (
+                    not had_inc_only
+                    or (valid_inc_only and _matches_md_labels(labels, valid_inc_only))
+                )
+                and not (
+                    exc_list and _matches_md_labels(labels, exc_list, fpath=ent_path)
+                )
+                and not (
+                    top_exclude
+                    and _matches_md_labels(labels, top_exclude, fpath=ent_path)
+                )
             ):
                 _add_file(af, labels)
             continue
 
-        nested_inc = [p for p in inc_only if "/" in p or "\\" in p]
-        flat_inc = [p for p in inc_only if "/" not in p and "\\" not in p]
-        if not inc_only or flat_inc:
+        nested_inc = [p for p in valid_inc_only if "/" in p or "\\" in p]
+        flat_inc = [p for p in valid_inc_only if "/" not in p and "\\" not in p]
+        if not had_inc_only or flat_inc:
             if allow_agent_subdirs:
                 cands = list(
                     _iter_agent_md_files(ent_path, discrepancies=discrepancies)
@@ -2459,13 +2689,17 @@ def _collect_md_manifest_entries(
             for cf in cands:
                 if allow_agent_subdirs and cf.name.lower() == "agent.md":
                     labels = (cf.parent.name, f"{cf.parent.name}/{cf.name}")
+                    f_target = cf.parent
                 else:
                     labels = (cf.name,)
-                if inc_only and not _matches_md_labels(labels, flat_inc):
+                    f_target = cf
+                if had_inc_only and not _matches_md_labels(labels, flat_inc):
                     continue
-                if exc_list and _matches_md_labels(labels, exc_list):
+                if exc_list and _matches_md_labels(labels, exc_list, fpath=f_target):
                     continue
-                if top_exclude and _matches_md_labels(labels, top_exclude):
+                if top_exclude and _matches_md_labels(
+                    labels, top_exclude, fpath=f_target
+                ):
                     continue
                 _add_file(cf, labels)
 
@@ -2501,10 +2735,17 @@ def _collect_md_manifest_entries(
                     if (allow_agent_subdirs and cand.name.lower() == "agent.md")
                     else cand.name
                 )
+                f_target = (
+                    cand.parent
+                    if (allow_agent_subdirs and cand.name.lower() == "agent.md")
+                    else cand
+                )
                 labels = (rel_norm, base_label)
-                if exc_list and _matches_md_labels(labels, exc_list):
+                if exc_list and _matches_md_labels(labels, exc_list, fpath=f_target):
                     continue
-                if top_exclude and _matches_md_labels(labels, top_exclude):
+                if top_exclude and _matches_md_labels(
+                    labels, top_exclude, fpath=f_target
+                ):
                     continue
                 _add_file(cand, labels)
 
@@ -2604,6 +2845,9 @@ def _audit_skill_body_caps(skill_md_entries, discrepancies, marketplace_notes):
         from_marketplace = bool(entry[1]) if len(entry) > 1 else False
         plugin_scope = entry[2] if len(entry) > 2 else None
         is_active = bool(entry[3]) if len(entry) > 3 else True
+        logical_folder = (
+            str(entry[4]).strip() if len(entry) > 4 and entry[4] else smd.parent.name
+        )
         if not smd.exists() or not smd.is_file():
             continue
         try:
@@ -2626,7 +2870,7 @@ def _audit_skill_body_caps(skill_md_entries, discrepancies, marketplace_notes):
                     {
                         "type": "skill_body_over_24kb_cap",
                         "file": str(smd),
-                        "finding": f"Skill '{smd.parent.name}' Markdown body is {body_bytes} bytes, exceeding Antigravity's {SKILL_BODY_BYTE_CAP}-byte preloaded body limit.",
+                        "finding": f"Skill '{logical_folder}' Markdown body is {body_bytes} bytes, exceeding Antigravity's {SKILL_BODY_BYTE_CAP}-byte preloaded body limit.",
                         "remediation": f"Move bulky tables or examples from '{smd.name}' into references/ so the body stays <= 24,000 bytes.",
                     }
                 )
@@ -2634,7 +2878,7 @@ def _audit_skill_body_caps(skill_md_entries, discrepancies, marketplace_notes):
             has_fm, scalars, _body_bytes = parsed_cache[rs]
 
         fm_name = scalars.get("name", "").strip() if has_fm else ""
-        folder_name = smd.parent.name
+        folder_name = logical_folder
         if plugin_scope and fm_name and fm_name != folder_name:
             plug_check_key = (rs, plugin_scope, folder_name)
             if plug_check_key not in seen_plugin_checks:
@@ -3241,13 +3485,12 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
 
     # Audit SKILL.md 24,000-byte preloaded body limit, plugin folder alignment, and partial 20,000-token customization budget
     raw_non_plugin_skills = []
-    non_cli_skill_excludes = set()
+    non_cli_skill_excludes = []
     for p_custom, repo_root in personal_roots:
         for dot in WORKSPACE_DOT_DIRS:
             p_sroot = p_custom / dot / "skills"
-            if p_sroot.exists() and p_sroot.is_dir():
-                for smd in sorted(p_sroot.glob("*/SKILL.md")):
-                    raw_non_plugin_skills.append((smd, False))
+            for sname, spkg_dir, smd in _iter_skills_in_root(p_sroot):
+                raw_non_plugin_skills.append((smd, False, spkg_dir, sname))
             p_sdirs, p_sexc = _collect_json_manifest_dirs(
                 p_custom / dot / "skills.json",
                 fallback_root=repo_root,
@@ -3257,18 +3500,18 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                 exact_match=True,
                 return_excludes=True,
             )
-            for pat in p_sexc:
-                if isinstance(pat, str) and pat.strip():
-                    non_cli_skill_excludes.add(pat.replace("\\", "/").strip("/"))
+            non_cli_skill_excludes.extend(
+                pat for pat in p_sexc if isinstance(pat, str) and pat.strip()
+            )
             for sdir in p_sdirs:
-                if (sdir / "SKILL.md").is_file():
-                    raw_non_plugin_skills.append((sdir / "SKILL.md", False))
+                smd = _resolve_skill_md_in_dir(sdir)
+                if smd is not None:
+                    raw_non_plugin_skills.append((smd, False, sdir, sdir.name))
     for ws_anc in workspace_chain:
         for dot in WORKSPACE_DOT_DIRS:
             ws_sroot = ws_anc / dot / "skills"
-            if ws_sroot.exists() and ws_sroot.is_dir():
-                for smd in sorted(ws_sroot.glob("*/SKILL.md")):
-                    raw_non_plugin_skills.append((smd, False))
+            for sname, spkg_dir, smd in _iter_skills_in_root(ws_sroot):
+                raw_non_plugin_skills.append((smd, False, spkg_dir, sname))
             ws_sdirs, ws_sexc = _collect_json_manifest_dirs(
                 ws_anc / dot / "skills.json",
                 fallback_root=ws_roots[0] if ws_roots else ws_anc,
@@ -3277,21 +3520,23 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                 exact_match=True,
                 return_excludes=True,
             )
-            for pat in ws_sexc:
-                if isinstance(pat, str) and pat.strip():
-                    non_cli_skill_excludes.add(pat.replace("\\", "/").strip("/"))
+            non_cli_skill_excludes.extend(
+                pat
+                for pat in ws_sexc
+                if isinstance(pat, str) and ws_sexc and pat.strip()
+            )
             for sdir in ws_sdirs:
-                if (sdir / "SKILL.md").is_file():
-                    raw_non_plugin_skills.append((sdir / "SKILL.md", False))
+                smd = _resolve_skill_md_in_dir(sdir)
+                if smd is not None:
+                    raw_non_plugin_skills.append((smd, False, sdir, sdir.name))
     for s_root, is_cli_only in (
         (config_root / "skills", False),
         (home_dir / ".agents" / "skills", False),
         (gemini_home / "antigravity-cli" / "skills", True),
         (gemini_home / "skills", True),
     ):
-        if s_root.exists() and s_root.is_dir():
-            for smd in sorted(s_root.glob("*/SKILL.md")):
-                raw_non_plugin_skills.append((smd, is_cli_only))
+        for sname, spkg_dir, smd in _iter_skills_in_root(s_root):
+            raw_non_plugin_skills.append((smd, is_cli_only, spkg_dir, sname))
     cfg_sdirs, cfg_sexc = _collect_json_manifest_dirs(
         config_root / "skills.json",
         fallback_root=config_root,
@@ -3300,17 +3545,24 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
         exact_match=True,
         return_excludes=True,
     )
-    for pat in cfg_sexc:
-        if isinstance(pat, str) and pat.strip():
-            non_cli_skill_excludes.add(pat.replace("\\", "/").strip("/"))
+    non_cli_skill_excludes.extend(
+        pat for pat in cfg_sexc if isinstance(pat, str) and pat.strip()
+    )
     for sdir in cfg_sdirs:
-        if (sdir / "SKILL.md").is_file():
-            raw_non_plugin_skills.append((sdir / "SKILL.md", False))
+        smd = _resolve_skill_md_in_dir(sdir)
+        if smd is not None:
+            raw_non_plugin_skills.append((smd, False, sdir, sdir.name))
 
     skill_md_entries = []
-    for smd, is_cli_only in raw_non_plugin_skills:
-        is_act = (not is_cli_only) and (smd.parent.name not in non_cli_skill_excludes)
-        skill_md_entries.append((smd, False, None, is_act))
+    for smd, is_cli_only, spkg_dir, sname in raw_non_plugin_skills:
+        is_excluded = bool(
+            non_cli_skill_excludes
+            and _match_manifest_dir_filter(
+                spkg_dir, (sname,), non_cli_skill_excludes, exact_match=True
+            )
+        )
+        is_act = (not is_cli_only) and (not is_excluded)
+        skill_md_entries.append((smd, False, None, is_act, sname))
 
     for pdir in enabled_plugin_dirs:
         from_mp = _is_mp_dir(pdir)
@@ -3355,8 +3607,8 @@ def probe_global_configuration_discrepancies(binaries, workspace_dir=None):
                     [],
                     marketplace_notes if from_mp else discrepancies,
                 )
-                for smd in sorted(cand_sroot.glob("*/SKILL.md")):
-                    skill_md_entries.append((smd, from_mp, plug_label, True))
+                for sname, _spkg_dir, smd in _iter_skills_in_root(cand_sroot):
+                    skill_md_entries.append((smd, from_mp, plug_label, True, sname))
     customization_meta_bytes += _audit_skill_body_caps(
         skill_md_entries, discrepancies, marketplace_notes
     )

@@ -14,6 +14,7 @@ Inspects tracked repository files for:
 
 import argparse
 import getpass
+import importlib
 import json
 import os
 from pathlib import Path
@@ -22,11 +23,11 @@ import subprocess
 import sys
 from typing import List, Optional, Set, Tuple
 
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:
+else:
     try:
-        import tomli as tomllib
+        tomllib = importlib.import_module("tomli")
     except ModuleNotFoundError:
         tomllib = None
 
@@ -367,8 +368,8 @@ def _parse_yaml_scalar(raw_val: str) -> object:
 def parse_yaml_frontmatter(fm_text: str) -> dict:
     """Parses YAML frontmatter into a dictionary, rejecting invalid YAML syntax."""
     try:
-        import yaml  # type: ignore
-    except ImportError:
+        yaml = importlib.import_module("yaml")
+    except ModuleNotFoundError:
         yaml = None
 
     if yaml is not None:
@@ -532,13 +533,15 @@ def check_manifest_integrity(repo_root: Path) -> List[str]:
         except Exception as ex:
             violations.append(f"manifest.json: Parse failed ({ex})")
 
-    # 2. Validate Antigravity plugin.json if present
-    plugin_json_path = repo_root / "plugin.json"
-    if plugin_json_path.exists():
+    # 2. Validate Antigravity plugin.json / .antigravity-plugin/plugin.json if present
+    for rel_pjson in ("plugin.json", ".antigravity-plugin/plugin.json"):
+        plugin_json_path = repo_root / rel_pjson
+        if not plugin_json_path.exists():
+            continue
         try:
             pdata = json.loads(plugin_json_path.read_text(encoding="utf-8"))
             if not isinstance(pdata, dict):
-                violations.append("plugin.json: Root payload must be a JSON object")
+                violations.append(f"{rel_pjson}: Root payload must be a JSON object")
             else:
                 pname = pdata.get("name")
                 if (
@@ -547,10 +550,10 @@ def check_manifest_integrity(repo_root: Path) -> List[str]:
                     or not re.fullmatch(r"[A-Za-z0-9_-]+", pname)
                 ):
                     violations.append(
-                        "plugin.json: 'name' field is required and must contain only letters, digits, hyphens, or underscores"
+                        f"{rel_pjson}: 'name' field is required and must contain only letters, digits, hyphens, or underscores"
                     )
         except Exception as ex:
-            violations.append(f"plugin.json: Parse failed ({ex})")
+            violations.append(f"{rel_pjson}: Parse failed ({ex})")
 
     # 3. Validate Antigravity .agents/skills.json if present
     skills_json_path = repo_root / ".agents" / "skills.json"
@@ -572,7 +575,17 @@ def check_manifest_integrity(repo_root: Path) -> List[str]:
                             violations.append(
                                 ".agents/skills.json: Each entry must specify a string 'path'"
                             )
-                        elif not epath.startswith("/") and not epath.startswith("~/"):
+                        elif (
+                            epath == "~"
+                            or epath.startswith("~/")
+                            or epath.startswith("~\\")
+                        ):
+                            continue
+                        elif epath.startswith("~"):
+                            violations.append(
+                                f".agents/skills.json: Unsupported '~user' tilde path (use '~/' or repo-relative path): {epath}"
+                            )
+                        elif not epath.startswith("/"):
                             resolved = repo_root / epath
                             if not resolved.exists():
                                 violations.append(
@@ -581,51 +594,73 @@ def check_manifest_integrity(repo_root: Path) -> List[str]:
         except Exception as ex:
             violations.append(f".agents/skills.json: Parse failed ({ex})")
 
-    # 4. Validate skills/*/SKILL.md YAML frontmatter
+    # 4. Validate skills/*/SKILL.md (and versioned skills/<package>/<version>/SKILL.md) YAML frontmatter
+    semver_dir_re = re.compile(
+        r"^(?:stable|v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$"
+    )
     skills_dir = repo_root / "skills"
     if skills_dir.exists() and skills_dir.is_dir():
         for skill_item in sorted(skills_dir.iterdir()):
             if not skill_item.is_dir() or skill_item.name.startswith("."):
                 continue
-            skill_md = skill_item / "SKILL.md"
-            rel_md = f"skills/{skill_item.name}/SKILL.md"
-            if not skill_md.exists():
-                violations.append(f"{rel_md}: Missing required SKILL.md file")
+            skill_targets: List[Tuple[Path, str, str]] = []
+            direct_md = skill_item / "SKILL.md"
+            if direct_md.exists():
+                skill_targets.append(
+                    (direct_md, f"skills/{skill_item.name}/SKILL.md", skill_item.name)
+                )
+            else:
+                for ver_dir in sorted(skill_item.iterdir()):
+                    if ver_dir.is_dir() and semver_dir_re.match(ver_dir.name):
+                        ver_md = ver_dir / "SKILL.md"
+                        if ver_md.exists():
+                            skill_targets.append(
+                                (
+                                    ver_md,
+                                    f"skills/{skill_item.name}/{ver_dir.name}/SKILL.md",
+                                    skill_item.name,
+                                )
+                            )
+            if not skill_targets:
+                violations.append(
+                    f"skills/{skill_item.name}/SKILL.md: Missing required SKILL.md file"
+                )
                 continue
-            try:
-                text = skill_md.read_text(encoding="utf-8")
-                if not text.startswith("---\n") and not text.startswith("---\r\n"):
-                    violations.append(
-                        f"{rel_md}: Missing YAML frontmatter opening '---'"
-                    )
-                    continue
-                parts = re.split(r"^---\s*$", text, maxsplit=2, flags=re.MULTILINE)
-                if len(parts) < 3:
-                    violations.append(f"{rel_md}: Unclosed YAML frontmatter block")
-                    continue
-                fm = parts[1]
+            for skill_md, rel_md, expected_name in skill_targets:
                 try:
-                    fm_data = parse_yaml_frontmatter(fm)
-                except ValueError as vex:
-                    violations.append(f"{rel_md}: Invalid YAML frontmatter ({vex})")
-                    continue
+                    text = skill_md.read_text(encoding="utf-8")
+                    if not text.startswith("---\n") and not text.startswith("---\r\n"):
+                        violations.append(
+                            f"{rel_md}: Missing YAML frontmatter opening '---'"
+                        )
+                        continue
+                    parts = re.split(r"^---\s*$", text, maxsplit=2, flags=re.MULTILINE)
+                    if len(parts) < 3:
+                        violations.append(f"{rel_md}: Unclosed YAML frontmatter block")
+                        continue
+                    fm = parts[1]
+                    try:
+                        fm_data = parse_yaml_frontmatter(fm)
+                    except ValueError as vex:
+                        violations.append(f"{rel_md}: Invalid YAML frontmatter ({vex})")
+                        continue
 
-                skill_name = fm_data.get("name")
-                skill_desc = fm_data.get("description")
-                if not isinstance(skill_name, str) or not skill_name.strip():
-                    violations.append(
-                        f"{rel_md}: Frontmatter 'name' must be a non-empty string"
-                    )
-                elif skill_name.strip() != skill_item.name:
-                    violations.append(
-                        f"{rel_md}: Frontmatter name '{skill_name.strip()}' does not match directory '{skill_item.name}'"
-                    )
-                if not isinstance(skill_desc, str) or not skill_desc.strip():
-                    violations.append(
-                        f"{rel_md}: Frontmatter 'description' must be a non-empty string"
-                    )
-            except Exception as ex:
-                violations.append(f"{rel_md}: Failed to validate SKILL.md ({ex})")
+                    skill_name = fm_data.get("name")
+                    skill_desc = fm_data.get("description")
+                    if not isinstance(skill_name, str) or not skill_name.strip():
+                        violations.append(
+                            f"{rel_md}: Frontmatter 'name' must be a non-empty string"
+                        )
+                    elif skill_name.strip() != expected_name:
+                        violations.append(
+                            f"{rel_md}: Frontmatter name '{skill_name.strip()}' does not match directory '{expected_name}'"
+                        )
+                    if not isinstance(skill_desc, str) or not skill_desc.strip():
+                        violations.append(
+                            f"{rel_md}: Frontmatter 'description' must be a non-empty string"
+                        )
+                except Exception as ex:
+                    violations.append(f"{rel_md}: Failed to validate SKILL.md ({ex})")
 
     return violations
 

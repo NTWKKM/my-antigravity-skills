@@ -1183,20 +1183,21 @@ class TestProbeEnvironment(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 3. Workspace manifests using unsupported ~/ paths
+            # 3. Workspace manifests: ~/ expands to Path.home() (App v2.41.1+ / CLI v1.5.30+), while ~user/... remains unsupported
             ws_root = tmp_path / "ws"
             (ws_root / ".git").mkdir(parents=True)
             (ws_root / ".agents").mkdir(parents=True)
             (tmp_home / "tilde_rules").mkdir(parents=True)
-            (tmp_home / "tilde_rules" / "ignored.md").write_text(
-                "---\ntrigger: always_on\n---\n" + ("z" * 500), encoding="utf-8"
+            tilde_rule_body = "Loaded tilde rule.\n"
+            (tmp_home / "tilde_rules" / "loaded.md").write_text(
+                "---\ntrigger: always_on\n---\n" + tilde_rule_body, encoding="utf-8"
             )
             (ws_root / ".agents" / "rules.json").write_text(
                 json.dumps({"entries": [{"path": "~/tilde_rules"}]}),
                 encoding="utf-8",
             )
             (ws_root / ".agents" / "skills.json").write_text(
-                json.dumps({"entries": [{"path": "~/tilde_skills"}]}),
+                json.dumps({"entries": [{"path": "~otheruser/tilde_skills"}]}),
                 encoding="utf-8",
             )
 
@@ -1221,18 +1222,20 @@ class TestProbeEnvironment(unittest.TestCase):
                 )
             )
 
-            # Manifest ~/ paths must emit manifest_tilde_path_unsupported and not load ~/tilde_rules
+            # ~/tilde_rules expands cleanly; only ~otheruser/... emits manifest_tilde_path_unsupported
             tilde_discs = [
                 d for d in discs if d.get("type") == "manifest_tilde_path_unsupported"
             ]
-            self.assertEqual(len(tilde_discs), 2)
+            self.assertEqual(len(tilde_discs), 1)
             self.assertEqual(
                 {d.get("path") for d in tilde_discs},
-                {"~/tilde_rules", "~/tilde_skills"},
+                {"~otheruser/tilde_skills"},
             )
 
-            # ~/ include must expand via Path.home() and strip included YAML frontmatter
-            expected_always_on = len(f"# Core\n{shared_body}\n".encode("utf-8"))
+            # ~/ include and ~/tilde_rules manifest entry both expand via Path.home()
+            expected_always_on = len(f"# Core\n{shared_body}\n".encode("utf-8")) + len(
+                ("---\ntrigger: always_on\n---\n" + tilde_rule_body).encode("utf-8")
+            )
             self.assertEqual(res["always_on_rule_bytes"], expected_always_on)
 
     def test_coderabbit_hardening_probe_and_audit_regressions(self):
@@ -1560,9 +1563,21 @@ class TestProbeEnvironment(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            flat_alias = tmp_path / "flat_alias"
+            flat_alias.mkdir(parents=True)
+            try:
+                (flat_alias / "migrate-schema").symlink_to(
+                    shared_sk / "database" / "migrate-schema"
+                )
+            except OSError:
+                (flat_alias / "migrate-schema").mkdir(parents=True)
+                (flat_alias / "migrate-schema" / "SKILL.md").write_text(
+                    "---\nname: migrate-schema\ndescription: m\n---\n",
+                    encoding="utf-8",
+                )
             sib_b = tmp_path / "sib_b.json"
             sib_b.write_text(
-                json.dumps({"entries": [{"path": str(shared_sk / "database")}]}),
+                json.dumps({"entries": [{"path": str(flat_alias)}]}),
                 encoding="utf-8",
             )
             parent_manifest = tmp_path / "parent_skills.json"
@@ -6771,6 +6786,314 @@ class TestAuditHardeningAndParity(unittest.TestCase):
             ):
                 self.assertIsNone(
                     probe_environment._resolve_personal_customization_dir(repo)
+                )
+
+    def test_v243_tilde_manifests_suffix_filters_versioned_skills_jj_and_ast_clean_safety(
+        self,
+    ):
+        """Verify App v2.41-v2.43 / CLI v1.5.30 specs: ~/ manifests, segment-anchored /suffix filters, versioned SemVer skills, .jj roots, and AST-clean check_repo_safety."""
+        import ast
+
+        repo_root = Path(__file__).resolve().parent.parent
+        # 1) check_repo_safety.py must have zero static AST imports of non-stdlib packages (tomli, yaml)
+        for rel_script in (
+            "scripts/check_repo_safety.py",
+            "skills/public-repo-safety/scripts/check_repo_safety.py",
+        ):
+            tree = ast.parse((repo_root / rel_script).read_text(encoding="utf-8"))
+            imported_roots = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imported_roots.add(alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imported_roots.add(node.module.split(".")[0])
+            self.assertNotIn("tomli", imported_roots)
+            self.assertNotIn("yaml", imported_roots)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_home = tmp_path / "home"
+            cfg_dir = fake_home / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "GEMINI.md").write_text(
+                "# Consolidated Global GEMINI\n", encoding="utf-8"
+            )
+
+            # 1b) check_repo_safety manifest checks: .antigravity-plugin/plugin.json, ~/ in skills.json, ~user flagged, versioned skills
+            sample_repo = tmp_path / "sample_repo"
+            (sample_repo / ".antigravity-plugin").mkdir(parents=True)
+            (sample_repo / ".antigravity-plugin" / "plugin.json").write_text(
+                json.dumps({"name": "sample-plugin"}), encoding="utf-8"
+            )
+            (sample_repo / ".agents").mkdir(parents=True)
+            (sample_repo / ".agents" / "skills.json").write_text(
+                json.dumps({"entries": [{"path": "~/personal-skills"}]}),
+                encoding="utf-8",
+            )
+            (sample_repo / "skills" / "ver-pkg" / "1.0.0").mkdir(parents=True)
+            (sample_repo / "skills" / "ver-pkg" / "1.0.0" / "SKILL.md").write_text(
+                "---\nname: ver-pkg\ndescription: Versioned package skill\n---\n# v1\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                check_repo_safety.check_manifest_integrity(sample_repo), []
+            )
+            (sample_repo / ".agents" / "skills.json").write_text(
+                json.dumps({"entries": [{"path": "~bob/skills"}]}),
+                encoding="utf-8",
+            )
+            viols = check_repo_safety.check_manifest_integrity(sample_repo)
+            self.assertTrue(any("~bob/skills" in v for v in viols))
+
+            # 2) Home-relative ~/ expansion in skills.json, plugins.json, agents.json + versioned skills (stable & SemVer) + Jujutsu .jj root
+            (fake_home / "shared_skills" / "home-skill").mkdir(parents=True)
+            (fake_home / "shared_skills" / "home-skill" / "SKILL.md").write_text(
+                "---\nname: home-skill\ndescription: From tilde manifest\n---\nBody\n",
+                encoding="utf-8",
+            )
+            (fake_home / "shared_agents").mkdir(parents=True)
+            (fake_home / "shared_agents" / "home-auditor.md").write_text(
+                "---\nname: home-auditor\ndescription: Tilde agent\n---\nPrompt\n",
+                encoding="utf-8",
+            )
+            home_plug = fake_home / "shared_plugins" / "ver-plug"
+            (home_plug / "skills" / "semver-skill" / "1.0.0").mkdir(parents=True)
+            (home_plug / "skills" / "semver-skill" / "v2.1.0").mkdir(parents=True)
+            (home_plug / "skills" / "semver-skill" / "2.1.0-rc.1").mkdir(parents=True)
+            (home_plug / "skills" / "chan-skill" / "v3.0.0").mkdir(parents=True)
+            (home_plug / "skills" / "chan-skill" / "stable").mkdir(parents=True)
+            (home_plug / "plugin.json").write_text(
+                json.dumps({"name": "ver-plug"}), encoding="utf-8"
+            )
+            (home_plug / "skills" / "semver-skill" / "1.0.0" / "SKILL.md").write_text(
+                "---\nname: semver-skill\ndescription: Old 1.0\n---\nOld\n",
+                encoding="utf-8",
+            )
+            (
+                home_plug / "skills" / "semver-skill" / "2.1.0-rc.1" / "SKILL.md"
+            ).write_text(
+                "---\nname: semver-skill\ndescription: RC 2.1\n---\nRC\n",
+                encoding="utf-8",
+            )
+            (home_plug / "skills" / "semver-skill" / "v2.1.0" / "SKILL.md").write_text(
+                "---\nname: semver-skill\ndescription: Latest 2.1\n---\n"
+                + ("x" * 24500),
+                encoding="utf-8",
+            )
+            (home_plug / "skills" / "chan-skill" / "v3.0.0" / "SKILL.md").write_text(
+                "---\nname: chan-skill\ndescription: Unstable 3.0\n---\n"
+                + ("y" * 24500),
+                encoding="utf-8",
+            )
+            (home_plug / "skills" / "chan-skill" / "stable" / "SKILL.md").write_text(
+                "---\nname: chan-skill\ndescription: Stable channel\n---\nShort stable\n",
+                encoding="utf-8",
+            )
+
+            (cfg_dir / "plugins.json").write_text(
+                json.dumps({"entries": [{"path": "~/shared_plugins"}]}),
+                encoding="utf-8",
+            )
+            (cfg_dir / "agents.json").write_text(
+                json.dumps({"entries": [{"path": "~/shared_agents"}]}),
+                encoding="utf-8",
+            )
+
+            # Jujutsu (.jj) workspace without .git, opened from nested child directory
+            jj_repo = tmp_path / "jj_repo"
+            jj_child = jj_repo / "services" / "api"
+            (jj_repo / ".jj").mkdir(parents=True)
+            (jj_repo / ".agents").mkdir(parents=True)
+            jj_child.mkdir(parents=True)
+            (jj_repo / "AGENTS.md").write_text("# JJ Root Rule\n", encoding="utf-8")
+            (jj_repo / ".agents" / "skills.json").write_text(
+                json.dumps({"entries": [{"path": "~/shared_skills"}]}),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(Path, "home", return_value=fake_home):
+                probe_res = probe_environment.probe_global_configuration_discrepancies(
+                    {}, workspace_dir=str(jj_child)
+                )
+                self.assertEqual(
+                    audit_trajectories.find_git_root(str(jj_child)),
+                    str(jj_repo.resolve()),
+                )
+
+            p_discs = probe_res["discrepancies"]
+            # Versioned skill must NOT trigger skill_name_folder_mismatch, and v2.1.0 (>24KB) must be selected over 1.0.0/rc, while stable (<24KB) wins over v3.0.0 (>24KB)
+            self.assertFalse(
+                any(d.get("type") == "skill_name_folder_mismatch" for d in p_discs)
+            )
+            over_cap_files = {
+                Path(d["file"]).resolve()
+                for d in p_discs
+                if d.get("type") == "skill_body_over_24kb_cap"
+            }
+            self.assertEqual(
+                over_cap_files,
+                {
+                    (
+                        home_plug / "skills" / "semver-skill" / "v2.1.0" / "SKILL.md"
+                    ).resolve()
+                },
+            )
+            # Both Global GEMINI.md and jj_repo/AGENTS.md must be counted in always_on_rule_bytes
+            self.assertEqual(
+                probe_res["always_on_rule_bytes"],
+                len(b"# Consolidated Global GEMINI\n") + len(b"# JJ Root Rule\n"),
+            )
+
+            (cfg_dir / "skills" / "standalone-ver" / "1.2.0").mkdir(parents=True)
+            (cfg_dir / "skills" / "standalone-ver" / "1.2.0" / "SKILL.md").write_text(
+                "---\nname: standalone-ver\ndescription: Standalone versioned skill\n---\nBody\n",
+                encoding="utf-8",
+            )
+            inst = audit_trajectories.discover_installed_customizations(
+                config_dir=cfg_dir, workspace_dirs=[jj_repo]
+            )
+            self.assertFalse(inst["inventory_incomplete"])
+            self.assertIn("home-skill", inst["skills"])
+            self.assertIn("standalone-ver", inst["skills"])
+            self.assertIn("ver-plug:semver-skill", inst["skills"])
+            self.assertIn("ver-plug:chan-skill", inst["skills"])
+            self.assertIn("home-auditor", inst["agents"])
+            self.assertIn("ver-plug", inst["plugins"])
+
+            # 3) Dec 12 json_configs.md filter semantics:
+            # - entries[].include_only ignores leading '/' and '..'
+            # - exclude / inherits[].include_only distinguish raw suffix 'team/exp-skill' vs segment-anchored '/team/exp-skill'
+            pool = tmp_path / "filter_pool"
+            (pool / "my-team" / "exp-skill").mkdir(parents=True)
+            (pool / "my-team" / "exp-skill" / "SKILL.md").write_text(
+                "---\nname: exp-skill\ndescription: my-team\n---\n", encoding="utf-8"
+            )
+            (pool / "team" / "exp-skill").mkdir(parents=True)
+            (pool / "team" / "exp-skill" / "SKILL.md").write_text(
+                "---\nname: exp-skill\ndescription: team\n---\n", encoding="utf-8"
+            )
+
+            bad_inc_manifest = tmp_path / "bad_inc_skills.json"
+            bad_inc_manifest.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": str(pool),
+                                "include_only": [
+                                    "/team/exp-skill",
+                                    "team/../team/exp-skill",
+                                ],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad_inc_discs = []
+            self.assertEqual(
+                probe_environment._collect_json_manifest_dirs(
+                    bad_inc_manifest,
+                    marker_relpaths=("SKILL.md",),
+                    discrepancies=bad_inc_discs,
+                    exact_match=True,
+                ),
+                [],
+            )
+            self.assertTrue(
+                any(
+                    d.get("type") == "ignored_manifest_include_pattern"
+                    for d in bad_inc_discs
+                )
+            )
+            self.assertEqual(
+                audit_trajectories._collect_json_manifest_dirs(
+                    bad_inc_manifest,
+                    marker_relpaths=("SKILL.md",),
+                    exact_match=True,
+                ),
+                [],
+            )
+
+            base_inh = tmp_path / "base_inh.json"
+            base_inh.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {"path": str(pool / "my-team")},
+                            {"path": str(pool / "team")},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            raw_suffix_exc = tmp_path / "raw_suffix_exc.json"
+            raw_suffix_exc.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {"path": str(base_inh), "exclude": ["team/exp-skill"]}
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            anchored_exc = tmp_path / "anchored_exc.json"
+            anchored_exc.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {"path": str(base_inh), "exclude": ["/team/exp-skill"]}
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            anchored_inc = tmp_path / "anchored_inc.json"
+            anchored_inc.write_text(
+                json.dumps(
+                    {
+                        "inherits": [
+                            {
+                                "path": str(base_inh),
+                                "include_only": ["/team/exp-skill"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            for mod in (probe_environment, audit_trajectories):
+                # Raw suffix 'team/exp-skill' matches BOTH .../my-team/exp-skill and .../team/exp-skill -> []
+                self.assertEqual(
+                    mod._collect_json_manifest_dirs(
+                        raw_suffix_exc,
+                        marker_relpaths=("SKILL.md",),
+                        exact_match=True,
+                    ),
+                    [],
+                )
+                # Segment-anchored '/team/exp-skill' excludes ONLY .../team/exp-skill, keeping .../my-team/exp-skill
+                kept = mod._collect_json_manifest_dirs(
+                    anchored_exc,
+                    marker_relpaths=("SKILL.md",),
+                    exact_match=True,
+                )
+                self.assertEqual(
+                    [d.resolve() for d in kept],
+                    [(pool / "my-team" / "exp-skill").resolve()],
+                )
+                # Segment-anchored include_only '/team/exp-skill' includes ONLY .../team/exp-skill
+                only_anchored = mod._collect_json_manifest_dirs(
+                    anchored_inc,
+                    marker_relpaths=("SKILL.md",),
+                    exact_match=True,
+                )
+                self.assertEqual(
+                    [d.resolve() for d in only_anchored],
+                    [(pool / "team" / "exp-skill").resolve()],
                 )
 
 
